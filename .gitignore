@@ -1,0 +1,24 @@
+# ESP-IDF build output
+build/
+managed_components/
+
+# Generated config. Project settings live in sdkconfig.defaults; sdkconfig will
+# hold Wi-Fi/MQTT credentials from Phase 3 on, so it must never be committed.
+# (dependencies.lock IS committed: it pins component versions.)
+sdkconfig
+sdkconfig.old
+
+# Editor / OS
+.vscode/
+.cache/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Recorded datasets can get large; commit only curated ones on purpose.
+data/raw/

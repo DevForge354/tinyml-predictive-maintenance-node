@@ -1,0 +1,517 @@
+/**
+ * @file pipeline.c
+ * @brief Sampling task, window collector and performance reporting.
+ *
+ * Timing design
+ *  - A 1 ms periodic esp_timer (hardware-backed, us resolution) only gives a
+ *    task notification. The I2C read happens in the sampler task, never in timer
+ *    context. (vTaskDelayUntil is tied to the 1 ms RTOS tick, so tick slip would
+ *    show up directly as sampling jitter.)
+ *  - The notification is a counter. If the sampler wakes with count > 1, it
+ *    missed slots ("overruns"). The sequence number skips ahead so the loss is
+ *    visible downstream.
+ *
+ * Decoupling acquisition from logging
+ *  - The sampler runs on core 1 at high priority and never blocks on anything
+ *    except the timer and the I2C transfer (queue send uses timeout 0).
+ *  - The window task (core 0, low priority) does the slow work: formatting,
+ *    CRC and UART output. If it falls behind, samples are dropped at the queue
+ *    and counted. The sampler itself never stalls.
+ *
+ * Shared counters live in one struct guarded by a spinlock (the two tasks run
+ * on different cores, so a plain volatile read-modify-write could lose updates).
+ */
+#include "pipeline.h"
+
+#include <inttypes.h>
+#include <math.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <string.h>
+#include "sdkconfig.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/task.h"
+#include "sensor.h"
+
+static const char *TAG = "pipeline";
+
+#define SAMPLE_RATE_HZ   CONFIG_PROJECT_SAMPLE_RATE_HZ
+#define WINDOW_SIZE      CONFIG_PROJECT_WINDOW_SIZE
+#define PERIOD_US        (1000000 / SAMPLE_RATE_HZ)
+
+/* With the UART driver's 16 KB TX buffer, a window print normally returns
+ * immediately. Two windows of queue still cover a full buffer stall
+ * (~60 ms per window at 921600 baud). 512 x 24 B = 12 KB of RAM. */
+#define QUEUE_LEN        (2 * WINDOW_SIZE)
+
+#define SAMPLER_PRIO     (configMAX_PRIORITIES - 3)
+#define WINDOW_PRIO      5
+#define SAMPLER_CORE     1   // core 0 stays free for Wi-Fi/MQTT later
+#define WINDOW_CORE      0
+#define SAMPLER_STACK    4096
+#define WINDOW_STACK     4096
+
+/* Sensor fault handling */
+#define MAX_CONSEC_ERRORS   20                 // 20 ms of failed reads -> declare the sensor down
+#define RECOVERY_RETRY_US   (1000 * 1000)      // one recovery attempt per second while down
+
+static const char *const LABEL_NAMES[] = { "normal", "imbalance", "loose" };
+
+#if CONFIG_PROJECT_LABEL_IMBALANCE
+#define DEFAULT_LABEL_IDX 1
+#elif CONFIG_PROJECT_LABEL_LOOSE
+#define DEFAULT_LABEL_IDX 2
+#else
+#define DEFAULT_LABEL_IDX 0
+#endif
+
+typedef struct {
+    int64_t t_us;      // esp_timer time captured just before the sensor read
+    uint32_t seq;      // timer slot number; increments every slot, even lost ones
+    float ax, ay, az;  // g
+} sample_t;
+
+/* Counters written by the sampler, read by the window task. Cumulative unless noted. */
+typedef struct {
+    uint32_t slots;          // timer slots elapsed (including missed ones)
+    uint32_t reads_ok;       // successful sensor reads
+    uint32_t queued;         // samples handed to the window task
+    uint32_t dropped;        // queue full: the window task fell behind
+    uint32_t overruns;       // timer slots the sampler missed (it was late)
+    uint32_t read_errors;    // sensor read failures
+    uint32_t down_slots;     // slots skipped while the sensor was offline
+    uint32_t sensor_down;    // times the sensor was declared offline
+    uint32_t period_min_us;  // per report period (reset by the reporter)
+    uint32_t period_max_us;  // per report period (reset by the reporter)
+} sampler_stats_t;
+
+static QueueHandle_t s_queue;
+static TaskHandle_t s_sampler_task;
+static TaskHandle_t s_window_task;
+static TaskHandle_t s_console_task;
+static esp_timer_handle_t s_timer;
+
+static sampler_stats_t s_st = { .period_min_us = UINT32_MAX };
+static uint32_t s_win_windows;
+static uint32_t s_win_discarded;
+static uint32_t s_win_gap_samples;
+static portMUX_TYPE s_st_lock = portMUX_INITIALIZER_UNLOCKED;
+
+static int s_label_idx = DEFAULT_LABEL_IDX;
+static uint32_t s_label_gen = 0;
+static portMUX_TYPE s_label_lock = portMUX_INITIALIZER_UNLOCKED;
+
+static void get_label_state(int *idx, uint32_t *gen)
+{
+    portENTER_CRITICAL(&s_label_lock);
+    *idx = s_label_idx;
+    *gen = s_label_gen;
+    portEXIT_CRITICAL(&s_label_lock);
+}
+
+const char *pipeline_label(void)
+{
+    int idx;
+    portENTER_CRITICAL(&s_label_lock);
+    idx = s_label_idx;
+    portEXIT_CRITICAL(&s_label_lock);
+    return LABEL_NAMES[idx];
+}
+
+esp_err_t pipeline_set_label(const char *label)
+{
+    if (label == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    int new_idx = -1;
+    for (int i = 0; i < (int)(sizeof(LABEL_NAMES) / sizeof(LABEL_NAMES[0])); i++) {
+        if (strcmp(label, LABEL_NAMES[i]) == 0) {
+            new_idx = i;
+            break;
+        }
+    }
+    if (new_idx < 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    int old_idx;
+    portENTER_CRITICAL(&s_label_lock);
+    old_idx = s_label_idx;
+    s_label_idx = new_idx;
+    s_label_gen++;
+    portEXIT_CRITICAL(&s_label_lock);
+
+    sensor_notify_label(LABEL_NAMES[new_idx]);
+
+    if (old_idx != new_idx) {
+        ESP_LOGI(TAG, "Label changed: %s -> %s", LABEL_NAMES[old_idx], LABEL_NAMES[new_idx]);
+    } else {
+        ESP_LOGI(TAG, "Label set: %s", LABEL_NAMES[new_idx]);
+    }
+    return ESP_OK;
+}
+
+void pipeline_set_console_task(TaskHandle_t task)
+{
+    portENTER_CRITICAL(&s_st_lock);
+    s_console_task = task;
+    portEXIT_CRITICAL(&s_st_lock);
+}
+
+void pipeline_get_status(pipeline_status_t *out)
+{
+    if (out == NULL) {
+        return;
+    }
+    out->label = pipeline_label();
+    portENTER_CRITICAL(&s_st_lock);
+    out->windows = s_win_windows;
+    out->discarded = s_win_discarded;
+    out->gap_samples = s_win_gap_samples;
+    out->dropped = s_st.dropped;
+    out->overruns = s_st.overruns;
+    out->read_errors = s_st.read_errors;
+    out->sensor_down = s_st.sensor_down;
+    portEXIT_CRITICAL(&s_st_lock);
+}
+
+/* ---------------------------------------------------------------- sampler */
+
+static void timer_cb(void *arg)
+{
+    // ESP_TIMER_TASK dispatch: runs in the esp_timer task, not an ISR.
+    xTaskNotifyGive(s_sampler_task);
+}
+
+static void sampler_task(void *arg)
+{
+    uint32_t seq = 0;
+    int64_t last_us = 0;
+    uint32_t consec_errors = 0;
+    bool down = false;
+    int64_t last_recovery_us = 0;
+
+    for (;;) {
+        uint32_t ticks = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
+        if (ticks == 0) {
+            ESP_LOGW(TAG, "sample timer silent for 100 ms");
+            continue;
+        }
+        int64_t now_us = esp_timer_get_time();
+
+        if (down) {
+            // Sensor offline: every slot is lost. Retry recovery once a second.
+            seq += ticks;
+            portENTER_CRITICAL(&s_st_lock);
+            s_st.slots += ticks;
+            s_st.down_slots += ticks;
+            portEXIT_CRITICAL(&s_st_lock);
+
+            if (now_us - last_recovery_us >= RECOVERY_RETRY_US) {
+                last_recovery_us = now_us;
+                if (sensor_recover() == ESP_OK) {
+                    down = false;
+                    consec_errors = 0;
+                    last_us = 0;  // don't measure a period across the outage
+                    ESP_LOGI(TAG, "sensor back online, sampling resumed");
+                }
+                // Slots that passed during the blocking recovery are picked up
+                // by the next ulTaskNotifyTake() and counted as down_slots or overruns.
+            }
+            continue;
+        }
+
+        uint32_t missed = ticks - 1;
+        seq += missed;
+
+        uint32_t period = 0;
+        bool have_period = (last_us != 0 && missed == 0);
+        if (have_period) {
+            period = (uint32_t)(now_us - last_us);
+        }
+        last_us = now_us;
+
+        sample_t s = { .t_us = now_us, .seq = seq++ };
+        esp_err_t err = sensor_read_accel(&s.ax, &s.ay, &s.az);
+        bool queued = false;
+        if (err == ESP_OK) {
+            consec_errors = 0;
+            queued = (xQueueSend(s_queue, &s, 0) == pdTRUE);
+        } else if (++consec_errors >= MAX_CONSEC_ERRORS) {
+            down = true;
+            last_recovery_us = 0;  // try a recovery on the next slot
+            ESP_LOGE(TAG, "sensor offline after %d consecutive errors (last: %s)",
+                     MAX_CONSEC_ERRORS, esp_err_to_name(err));
+        }
+
+        portENTER_CRITICAL(&s_st_lock);
+        s_st.slots += ticks;
+        s_st.overruns += missed;
+        if (have_period) {
+            if (period < s_st.period_min_us) s_st.period_min_us = period;
+            if (period > s_st.period_max_us) s_st.period_max_us = period;
+        }
+        if (err == ESP_OK) {
+            s_st.reads_ok++;
+            if (queued) s_st.queued++; else s_st.dropped++;
+        } else {
+            s_st.read_errors++;
+            if (down) s_st.sensor_down++;
+        }
+        portEXIT_CRITICAL(&s_st_lock);
+    }
+}
+
+/* ----------------------------------------------------------- window task */
+
+/* Standard CRC-32 (IEEE 802.3, reflected, poly 0xEDB88320), identical to
+ * Python's zlib.crc32. Bitwise: about 0.5 ms per window, no table in RAM. */
+static uint32_t crc32_update(uint32_t crc, const char *buf, size_t len)
+{
+    crc = ~crc;
+    while (len--) {
+        crc ^= (uint8_t)*buf++;
+        for (int k = 0; k < 8; k++) {
+            crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+        }
+    }
+    return ~crc;
+}
+
+static inline int to_counts(float g)
+{
+    long c = lroundf(g * SENSOR_LSB_PER_G);
+    if (c > INT16_MAX) c = INT16_MAX;
+    if (c < INT16_MIN) c = INT16_MIN;
+    return (int)c;
+}
+
+/* Worst case: header ~150 chars, each sample ",-32768,-32768,-32768" = 21 chars,
+ * trailer ",*XXXXXXXX\n" = 11 chars. Static to stay off the task stack. */
+#define HEADER_MAX   192
+#define LINE_BUF_LEN (HEADER_MAX + WINDOW_SIZE * 21 + 16)
+static char s_line[LINE_BUF_LEN];
+static sample_t s_window[WINDOW_SIZE];
+
+static void print_window(uint32_t window_id, const char *label)
+{
+    int len = snprintf(s_line, HEADER_MAX,
+                       "DATA,2,%s,%s,%" PRIu32 ",%" PRIu32 ",%d,%" PRId64 ",%" PRId64 ",%d",
+                       sensor_backend_name(), label, window_id, s_window[0].seq,
+                       WINDOW_SIZE, s_window[0].t_us, s_window[WINDOW_SIZE - 1].t_us,
+                       SENSOR_LSB_PER_G);
+    if (len < 0 || len >= HEADER_MAX) {
+        ESP_LOGE(TAG, "DATA header truncated, window %" PRIu32 " skipped", window_id);
+        return;
+    }
+    for (int i = 0; i < WINDOW_SIZE; i++) {
+        int n = snprintf(s_line + len, sizeof(s_line) - len, ",%d,%d,%d",
+                         to_counts(s_window[i].ax), to_counts(s_window[i].ay),
+                         to_counts(s_window[i].az));
+        if (n < 0 || n >= (int)sizeof(s_line) - len) {
+            ESP_LOGE(TAG, "DATA line overflow, window %" PRIu32 " skipped", window_id);
+            return;  // cannot happen with the sizing above; kept as a hard guard
+        }
+        len += n;
+    }
+    uint32_t crc = crc32_update(0, s_line, len);
+    len += snprintf(s_line + len, sizeof(s_line) - len, ",*%08" PRIX32 "\n", crc);
+
+    // One fwrite holds the stdout lock for the whole line, so log lines from
+    // other tasks cannot be interleaved into the middle of a DATA line.
+    fwrite(s_line, 1, len, stdout);
+    fflush(stdout);
+}
+
+typedef struct {
+    int64_t t_us;
+    sampler_stats_t st;
+} snapshot_t;
+
+static void report(snapshot_t *prev, uint32_t windows, uint32_t win_discarded,
+                   uint32_t gap_samples, uint32_t *q_peak)
+{
+    snapshot_t cur = { .t_us = esp_timer_get_time() };
+    TaskHandle_t console_task;
+    portENTER_CRITICAL(&s_st_lock);
+    cur.st = s_st;
+    s_st.period_min_us = UINT32_MAX;
+    s_st.period_max_us = 0;
+    console_task = s_console_task;
+    portEXIT_CRITICAL(&s_st_lock);
+
+    float dt = (cur.t_us - prev->t_us) / 1e6f;
+    float timer_hz = (cur.st.slots - prev->st.slots) / dt;
+    float read_hz = (cur.st.reads_ok - prev->st.reads_ok) / dt;
+
+    uint32_t pmin = cur.st.period_min_us == UINT32_MAX ? 0 : cur.st.period_min_us;
+    uint32_t pmax = cur.st.period_max_us;
+    uint32_t jitter = 0;
+    if (pmax != 0) {
+        uint32_t lo = PERIOD_US > pmin ? PERIOD_US - pmin : 0;
+        uint32_t hi = pmax > PERIOD_US ? pmax - PERIOD_US : 0;
+        jitter = lo > hi ? lo : hi;
+    }
+
+    sensor_diag_t d;
+    sensor_get_diag(&d);
+    unsigned console_hwm = console_task ? (unsigned)uxTaskGetStackHighWaterMark(console_task) : 0u;
+
+    ESP_LOGI("stats", "target=%dHz timer=%.1fHz read=%.1fHz period=%" PRIu32 "..%" PRIu32
+             "us jitter=%" PRIu32 "us | dropped=%" PRIu32 " overruns=%" PRIu32
+             " read_err=%" PRIu32 " q_peak=%" PRIu32 "/%d",
+             SAMPLE_RATE_HZ, timer_hz, read_hz, pmin, pmax, jitter,
+             cur.st.dropped, cur.st.overruns, cur.st.read_errors, *q_peak, QUEUE_LEN);
+    ESP_LOGI("health", "src=%s windows=%" PRIu32 " discarded=%" PRIu32 " gap_samples=%" PRIu32
+             " | down=%" PRIu32 " down_slots=%" PRIu32 " recov=%" PRIu32
+             " i2c_err=%" PRIu32 " dup=%" PRIu32 " sat=%" PRIu32 " stuck=%" PRIu32
+             " | stack_free sampler=%u window=%u console=%u",
+             sensor_backend_name(), windows, win_discarded, gap_samples,
+             cur.st.sensor_down, cur.st.down_slots, d.recoveries,
+             d.i2c_errors, d.duplicates, d.saturated, d.stuck_events,
+             (unsigned)uxTaskGetStackHighWaterMark(s_sampler_task),
+             (unsigned)uxTaskGetStackHighWaterMark(NULL),
+             console_hwm);
+
+    *prev = cur;
+    *q_peak = 0;
+}
+
+/* Discard any partial window and drain pre-switch samples sitting in s_queue so
+ * neither real nor mock transitions mix samples across two labels. */
+static bool check_label_switch(int *active_idx, uint32_t *active_gen, int *idx,
+                               uint32_t *expected_seq, bool *first,
+                               const sample_t *just_popped)
+{
+    int cur_idx;
+    uint32_t cur_gen;
+    get_label_state(&cur_idx, &cur_gen);
+    if (cur_gen == *active_gen) {
+        return false;
+    }
+
+    if (*idx > 0) {
+        ESP_LOGI(TAG, "Discarding %d partial samples on label change (-> %s)",
+                 *idx, LABEL_NAMES[cur_idx]);
+        *idx = 0;
+    }
+    if (just_popped != NULL) {
+        *expected_seq = just_popped->seq + 1;
+        *first = false;
+    }
+    for (int d = 0; d < QUEUE_LEN; d++) {
+        sample_t stale;
+        if (xQueueReceive(s_queue, &stale, 0) != pdTRUE) {
+            break;
+        }
+        *expected_seq = stale.seq + 1;
+        *first = false;
+    }
+    *active_idx = cur_idx;
+    *active_gen = cur_gen;
+    return true;
+}
+
+static void window_task(void *arg)
+{
+    uint32_t window_id = 0;
+    uint32_t win_discarded = 0;
+    uint32_t gap_samples = 0;     // samples missing from the stream, as seen by this task
+    uint32_t expected_seq = 0;
+    uint32_t q_peak = 0;
+    bool first = true;
+    int idx = 0;
+
+    int active_label_idx = 0;
+    uint32_t active_gen = 0;
+    get_label_state(&active_label_idx, &active_gen);
+
+    snapshot_t prev = { .t_us = esp_timer_get_time() };
+    const int64_t report_period_us = (int64_t)CONFIG_PROJECT_STATS_PERIOD_S * 1000000;
+
+    for (;;) {
+        sample_t s;
+        bool got = (xQueueReceive(s_queue, &s, pdMS_TO_TICKS(50)) == pdTRUE);
+
+        if (check_label_switch(&active_label_idx, &active_gen, &idx,
+                               &expected_seq, &first, got ? &s : NULL)) {
+            got = false;
+        }
+
+        if (got) {
+            uint32_t waiting = uxQueueMessagesWaiting(s_queue) + 1;
+            if (waiting > q_peak) q_peak = waiting;
+
+            if (!first && s.seq != expected_seq) {
+                // Lost samples (drop, overrun, read error or sensor outage).
+                // A window must be a uniform time series for the FFT, so the
+                // partial window is thrown away and collection restarts here.
+                gap_samples += s.seq - expected_seq;
+                if (idx > 0) {
+                    win_discarded++;
+                    idx = 0;
+                }
+                portENTER_CRITICAL(&s_st_lock);
+                s_win_discarded = win_discarded;
+                s_win_gap_samples = gap_samples;
+                portEXIT_CRITICAL(&s_st_lock);
+            }
+            first = false;
+            expected_seq = s.seq + 1;
+
+            s_window[idx++] = s;
+            if (idx == WINDOW_SIZE) {
+                if (!check_label_switch(&active_label_idx, &active_gen, &idx,
+                                        &expected_seq, &first, NULL)) {
+                    print_window(window_id++, LABEL_NAMES[active_label_idx]);
+                    idx = 0;
+                    portENTER_CRITICAL(&s_st_lock);
+                    s_win_windows = window_id;
+                    portEXIT_CRITICAL(&s_st_lock);
+                }
+            }
+        }
+
+        if (esp_timer_get_time() - prev.t_us >= report_period_us) {
+            report(&prev, window_id, win_discarded, gap_samples, &q_peak);
+        }
+    }
+}
+
+/* -------------------------------------------------------------- startup */
+
+esp_err_t pipeline_start(void)
+{
+    s_queue = xQueueCreate(QUEUE_LEN, sizeof(sample_t));
+    if (s_queue == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+    if (xTaskCreatePinnedToCore(sampler_task, "sampler", SAMPLER_STACK, NULL, SAMPLER_PRIO,
+                                &s_sampler_task, SAMPLER_CORE) != pdPASS ||
+        xTaskCreatePinnedToCore(window_task, "window", WINDOW_STACK, NULL, WINDOW_PRIO,
+                                &s_window_task, WINDOW_CORE) != pdPASS) {
+        // Boot-time failure only; the caller treats it as fatal, so no cleanup.
+        return ESP_ERR_NO_MEM;
+    }
+
+    const esp_timer_create_args_t args = {
+        .callback = timer_cb,
+        .dispatch_method = ESP_TIMER_TASK,
+        .name = "sample_tick",
+    };
+    esp_err_t err = esp_timer_create(&args, &s_timer);
+    if (err == ESP_OK) {
+        err = esp_timer_start_periodic(s_timer, PERIOD_US);
+    }
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    ESP_LOGI(TAG, "Started: %d Hz, window=%d, queue=%d, label=%s, source=%s%s",
+             SAMPLE_RATE_HZ, WINDOW_SIZE, QUEUE_LEN, pipeline_label(), sensor_backend_name(),
+             sensor_is_simulated() ? " (SIMULATED)" : "");
+    return ESP_OK;
+}

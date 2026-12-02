@@ -1,0 +1,7 @@
+# Keep LF everywhere so edits from different tools (Antigravity, Claude Code,
+# VS Code) never show up as whole-file line-ending diffs.
+* text=auto eol=lf
+
+*.png binary
+*.jpg binary
+*.tflite binary

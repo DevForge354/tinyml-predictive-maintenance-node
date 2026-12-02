@@ -1,0 +1,84 @@
+menu "TinyML PdM Node"
+
+    config PROJECT_USE_MOCK_SENSOR
+        bool "Use mock (synthetic) sensor instead of MPU6050"
+        default y
+        help
+            When enabled, the firmware generates synthetic vibration data so the
+            whole pipeline can be tested without hardware. Disable this once the
+            MPU6050 is wired up.
+
+    config PROJECT_MOCK_ROTATION_HZ
+        int "Mock: fan rotation frequency (Hz)"
+        depends on PROJECT_USE_MOCK_SENSOR
+        range 5 120
+        default 40
+        help
+            Nominal 1X frequency of the simulated fan (40 Hz = 2400 RPM). Keep
+            4x this value below half the sample rate so the harmonics don't alias.
+
+    config PROJECT_MOCK_NOISE_MG
+        int "Mock: noise amplitude (milli-g)"
+        depends on PROJECT_USE_MOCK_SENSOR
+        range 0 500
+        default 10
+        help
+            Peak amplitude of the uniform noise added to every axis. Raise it to
+            test how robust features and models are to noisy data.
+
+    config PROJECT_SAMPLE_RATE_HZ
+        int "Accelerometer sample rate (Hz)"
+        range 100 1000
+        default 1000
+        help
+            Fixed sampling rate. 1000 Hz is the upper practical limit for the
+            MPU6050 accelerometer (its accel output rate is 1 kHz).
+
+    config PROJECT_WINDOW_SIZE
+        int "Samples per window"
+        range 64 1024
+        default 256
+        help
+            Number of samples collected per window (one CSV line per window).
+            A power of two is recommended because the FFT stage needs one.
+
+    choice PROJECT_LABEL
+        prompt "Recording label (class being recorded)"
+        default PROJECT_LABEL_NORMAL
+        help
+            Default tag written on every DATA line at boot. Can be changed at
+            runtime via the UART 'label normal|imbalance|loose' command.
+
+        config PROJECT_LABEL_NORMAL
+            bool "normal"
+        config PROJECT_LABEL_IMBALANCE
+            bool "imbalance"
+        config PROJECT_LABEL_LOOSE
+            bool "loose"
+    endchoice
+
+    config PROJECT_STATS_PERIOD_S
+        int "Statistics log period (s)"
+        range 1 60
+        default 5
+
+    menu "MPU6050 I2C"
+        depends on !PROJECT_USE_MOCK_SENSOR
+
+        config PROJECT_I2C_SDA_GPIO
+            int "SDA GPIO"
+            default 21
+        config PROJECT_I2C_SCL_GPIO
+            int "SCL GPIO"
+            default 22
+        config PROJECT_I2C_FREQ_HZ
+            int "I2C clock (Hz)"
+            default 400000
+        config PROJECT_MPU6050_ADDR
+            hex "MPU6050 I2C address"
+            default 0x68
+            help
+                0x68 when AD0 is tied to GND, 0x69 when AD0 is tied to 3.3V.
+    endmenu
+
+endmenu

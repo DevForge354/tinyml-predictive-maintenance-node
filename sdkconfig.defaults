@@ -1,0 +1,13 @@
+# Applied the first time sdkconfig is generated (delete sdkconfig to re-apply).
+
+# 1 kHz FreeRTOS tick: finer vTaskDelay granularity. Sampling itself is driven
+# by esp_timer, so it does not depend on this.
+CONFIG_FREERTOS_HZ=1000
+
+# Raw windows are ~5 KB of text each, 4 windows/s at 1 kHz = ~20 KB/s.
+# 115200 baud (~11 KB/s) is too slow, so the console runs at 921600.
+# idf.py monitor picks this baud up automatically.
+CONFIG_ESP_CONSOLE_UART_BAUDRATE=921600
+
+# Optimize for performance (matters later for FFT + inference).
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
