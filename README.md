@@ -126,6 +126,10 @@ pip install pyserial numpy matplotlib
 python tools/record_session.py --port COM7 --windows 150 --session day1
 ```
 
+After each label switch the script discards `--settle` seconds of data (default 3 s)
+so fan spin-up is never recorded, and it stops with an error if the firmware does not
+confirm the label switch. Host test: `python tools/test_record_session.py`.
+
 Or record a single class:
 
 ```

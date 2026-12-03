@@ -58,8 +58,23 @@ def switch_label(ser, label, timeout_s=2.5):
             if ("Label changed:" in line or "Label set:" in line) and label in line:
                 print(line)
                 return True
-    print(f"note: no label ack seen within {timeout_s:.1f}s; validating DATA lines strictly.")
     return False
+
+
+def settle_stream(ser, settle_s):
+    """Read and discard DATA lines for `settle_s` seconds after a label switch."""
+    if settle_s <= 0:
+        return
+    print(f"Settling {settle_s:g} s (fan spin-up)...")
+    deadline = time.monotonic() + settle_s
+    while time.monotonic() < deadline:
+        raw = ser.readline()
+        if not raw:
+            continue
+        line = raw.decode("ascii", errors="replace").strip()
+        if not line.startswith("DATA,"):
+            if "stats:" in line or "health:" in line or line.startswith(("E (", "W (")):
+                print(line)
 
 
 def parse_args():
@@ -68,6 +83,8 @@ def parse_args():
     p.add_argument("--port", required=True, help="Serial port, e.g. COM7 or /dev/ttyUSB0")
     p.add_argument("--baud", type=int, default=921600, help="Must match CONFIG_ESP_CONSOLE_UART_BAUDRATE")
     p.add_argument("--windows", type=int, default=150, help="Valid windows to record per class (default: 150)")
+    p.add_argument("--settle", type=float, default=3.0,
+                   help="Seconds to discard DATA lines after each label switch (default: 3)")
     p.add_argument("--session", default=default_session,
                    help="Session tag for output filenames (default: current timestamp)")
     p.add_argument("--out-dir", default="data/raw", help="Output directory (default: data/raw)")
@@ -78,6 +95,8 @@ def main():
     args = parse_args()
     if args.windows <= 0:
         sys.exit("--windows must be > 0")
+    if args.settle < 0:
+        sys.exit("--settle must be >= 0")
 
     try:
         import serial
@@ -88,10 +107,16 @@ def main():
     print(f"Connected to {args.port} @ {args.baud} baud (session={args.session}, target={args.windows} windows/class)")
 
     results = []
+    ack_failed = False
     try:
         for label in LABELS:
             input(f"\nSet up {label.upper()}, press Enter (or Ctrl+C to abort): ")
-            switch_label(ser, label)
+            if not switch_label(ser, label):
+                print(f"Firmware did not confirm 'label {label}'. "
+                      "Is the firmware flashed and the port correct?", file=sys.stderr)
+                ack_failed = True
+                break
+            settle_stream(ser, args.settle)
             counts, gaps, out_path = record_windows(
                 iter_serial_lines(ser),
                 expected_label=label,
@@ -121,7 +146,9 @@ def main():
         print("\nInspect with:")
         print(f"  python tools/inspect_data.py {' '.join(saved_paths)}")
 
-    all_done = len(results) == len(LABELS) and all(saved >= args.windows for _, saved, _ in results)
+    all_done = (not ack_failed
+                and len(results) == len(LABELS)
+                and all(saved >= args.windows for _, saved, _ in results))
     return 0 if all_done else 1
 
 
