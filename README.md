@@ -183,8 +183,28 @@ I (10345) health: src=mpu6050 windows=19 discarded=0 gap_samples=0 | down=0 down
 | CRC32: firmware algorithm vs Python `zlib.crc32` | **passed** (host-compiled test) |
 | Mock classes are spectrally distinct | **passed** (host-compiled, FFT checked) |
 | Logger validation (CRC, label, source, gaps) | **passed** (replay test) |
-| Sample rate, jitter, drops on a real ESP32 | **not yet measured** |
+| Sample rate, jitter, drops on a real ESP32 (mock sensor) | **hardware-tested**, see below |
+| Runtime `status` / `label` commands | **hardware-tested** (label switch also switches mock mode) |
 | MPU6050 init, recovery after unplugging | **not yet tested on hardware** |
+
+#### Hardware result: mock sensor, ESP32-D0WD-V3 @ 240 MHz (2026-12-03)
+
+22 s capture, raw DATA streaming on, 921600 baud:
+
+| Metric | Measured |
+|--------|----------|
+| Timer rate / read rate | 1000.0 Hz / 1000.0 Hz |
+| Sample period (min..max) | 810..1190 us (jitter 190 us) |
+| Overruns / dropped / discarded windows | 0 / 0 / 0 |
+| Valid windows (CRC-checked on PC) | 85 of 85 complete lines, no sequence gaps |
+| Queue peak | 141 / 512 |
+| Free stack: sampler / window / console | 3496 / 1744 / 1908 bytes |
+
+Bug found on hardware: the console was silently at **115200** baud because ESP-IDF 5.x
+ignores `CONFIG_ESP_CONSOLE_UART_BAUDRATE` unless `CONFIG_ESP_CONSOLE_UART_CUSTOM=y`.
+At 115200 the UART could not carry the ~20 KB/s raw stream: the read rate fell to 962 Hz,
+with 38 missed samples/s, period 16..2366 us, and about half of all windows discarded (the
+gap detection caught every one). Fixed in `sdkconfig.defaults`.
 
 ## Known limitations
 
@@ -200,6 +220,12 @@ I (10345) health: src=mpu6050 windows=19 discarded=0 gap_samples=0 | down=0 down
    Train and evaluate on real recordings, and use mock data only for pipeline testing.
 4. When a recovery attempt **succeeds**, the timer slots that passed during it
    (about 150 ms, since recovery blocks) are counted as `overruns`, not `down_slots`.
+5. **UART back-pressure disturbs sampling timing.** When the console cannot keep up
+   (seen at 115200 baud), the sampler is woken late, not just the output delayed.
+   The sample timer is dispatched from the esp_timer task on core 0, which shares
+   that core with the UART output. At 921600 baud the residual jitter is about 190 us.
+   Options if it matters: `ESP_TIMER_ISR` dispatch, or turning raw streaming off
+   (planned for Phase 3).
 
 ## Roadmap
 

@@ -7,7 +7,14 @@ CONFIG_FREERTOS_HZ=1000
 # Raw windows are ~5 KB of text each, 4 windows/s at 1 kHz = ~20 KB/s.
 # 115200 baud (~11 KB/s) is too slow, so the console runs at 921600.
 # idf.py monitor picks this baud up automatically.
+# NOTE: in ESP-IDF 5.x the baud rate is only applied with the CUSTOM console
+# option; without it the console silently stays at 115200 (found on hardware).
+CONFIG_ESP_CONSOLE_UART_CUSTOM=y
+CONFIG_ESP_CONSOLE_UART_NUM=0
 CONFIG_ESP_CONSOLE_UART_BAUDRATE=921600
+
+# ESP32-D0WD-V3 DevKit has 4 MB flash (esptool detected it). Room for the model later.
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
 
 # Optimize for performance (matters later for FFT + inference).
 CONFIG_COMPILER_OPTIMIZATION_PERF=y
