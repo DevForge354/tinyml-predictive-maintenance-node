@@ -36,6 +36,17 @@
 #include "freertos/task.h"
 #include "sensor.h"
 
+/* Tick source. With the real sensor and CONFIG_PROJECT_SAMPLING_DRDY, the
+ * sensor's data-ready pulse (INT pin) wakes the sampler, so every read gets a
+ * fresh sample (no duplicates from two unsynchronised 1 kHz clocks). Otherwise
+ * a 1 ms esp_timer does. Everything downstream is identical. */
+#if !CONFIG_PROJECT_USE_MOCK_SENSOR && CONFIG_PROJECT_SAMPLING_DRDY
+#define USE_DRDY 1
+#include "driver/gpio.h"
+#else
+#define USE_DRDY 0
+#endif
+
 static const char *TAG = "pipeline";
 
 #define SAMPLE_RATE_HZ   CONFIG_PROJECT_SAMPLE_RATE_HZ
@@ -86,13 +97,17 @@ typedef struct {
     uint32_t sensor_down;    // times the sensor was declared offline
     uint32_t period_min_us;  // per report period (reset by the reporter)
     uint32_t period_max_us;  // per report period (reset by the reporter)
+    uint64_t period_sum_us;  // per report period: for the measured mean period
+    uint32_t period_n;       // per report period
 } sampler_stats_t;
 
 static QueueHandle_t s_queue;
 static TaskHandle_t s_sampler_task;
 static TaskHandle_t s_window_task;
 static TaskHandle_t s_console_task;
+#if !USE_DRDY
 static esp_timer_handle_t s_timer;
+#endif
 
 static sampler_stats_t s_st = { .period_min_us = UINT32_MAX };
 static uint32_t s_win_windows;
@@ -180,31 +195,103 @@ void pipeline_get_status(pipeline_status_t *out)
 
 /* ---------------------------------------------------------------- sampler */
 
+#if USE_DRDY
+/* No pulse for this long means the sensor stopped producing data (INT wire off,
+ * chip reset, bus dead): treat it as an outage and start recovery. */
+#define TICK_TIMEOUT_MS  20
+
+static volatile int64_t s_drdy_t_us;   // ISR timestamp of the latest data-ready pulse
+static portMUX_TYPE s_drdy_lock = portMUX_INITIALIZER_UNLOCKED;
+
+static void IRAM_ATTR drdy_isr(void *arg)
+{
+    portENTER_CRITICAL_ISR(&s_drdy_lock);
+    s_drdy_t_us = esp_timer_get_time();  // closest we get to the true sample instant
+    portEXIT_CRITICAL_ISR(&s_drdy_lock);
+    BaseType_t woken = pdFALSE;
+    vTaskNotifyGiveFromISR(s_sampler_task, &woken);
+    if (woken) {
+        portYIELD_FROM_ISR();
+    }
+}
+
+static int64_t tick_time_us(void)
+{
+    portENTER_CRITICAL(&s_drdy_lock);   // 64-bit read must not tear against the ISR
+    int64_t t = s_drdy_t_us;
+    portEXIT_CRITICAL(&s_drdy_lock);
+    return t;
+}
+
+/* Called from the sampler task so the GPIO ISR is registered on core 1, next to
+ * the sampler and away from the UART load on core 0. */
+static esp_err_t drdy_install(void)
+{
+    const gpio_config_t io = {
+        .pin_bit_mask = 1ULL << CONFIG_PROJECT_MPU_INT_GPIO,
+        .mode = GPIO_MODE_INPUT,
+        .pull_down_en = GPIO_PULLDOWN_ENABLE,  // INT is push-pull active high; keep it low if the wire is off
+        .intr_type = GPIO_INTR_POSEDGE,
+    };
+    esp_err_t err = gpio_config(&io);
+    if (err == ESP_OK) {
+        err = gpio_install_isr_service(0);
+        if (err == ESP_ERR_INVALID_STATE) {
+            err = ESP_OK;  // already installed by someone else
+        }
+    }
+    if (err == ESP_OK) {
+        err = gpio_isr_handler_add(CONFIG_PROJECT_MPU_INT_GPIO, drdy_isr, NULL);
+    }
+    return err;
+}
+#else
+#define TICK_TIMEOUT_MS  100
+
 static void timer_cb(void *arg)
 {
     // ESP_TIMER_TASK dispatch: runs in the esp_timer task, not an ISR.
     xTaskNotifyGive(s_sampler_task);
 }
 
+static int64_t tick_time_us(void)
+{
+    return esp_timer_get_time();
+}
+#endif
+
 static void sampler_task(void *arg)
 {
     uint32_t seq = 0;
     int64_t last_us = 0;
+#if USE_DRDY
+    int64_t last_good_us = 0;   // timestamp of the last successful read (outage length)
+#endif
     uint32_t consec_errors = 0;
     bool down = false;
+    uint32_t down_ticks = 0;    // ticks seen since going down (DRDY: pulses may continue if only I2C failed)
     int64_t last_recovery_us = 0;
 
+#if USE_DRDY
+    s_sampler_task = xTaskGetCurrentTaskHandle();  // the ISR may fire before xTaskCreate returns
+    esp_err_t ierr = drdy_install();
+    if (ierr != ESP_OK) {
+        ESP_LOGE(TAG, "data-ready GPIO%d setup failed: %s", CONFIG_PROJECT_MPU_INT_GPIO,
+                 esp_err_to_name(ierr));
+    } else {
+        ESP_LOGI(TAG, "sampling on data-ready interrupt, GPIO%d (core %d)",
+                 CONFIG_PROJECT_MPU_INT_GPIO, xPortGetCoreID());
+    }
+#endif
+
     for (;;) {
-        uint32_t ticks = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
-        if (ticks == 0) {
-            ESP_LOGW(TAG, "sample timer silent for 100 ms");
-            continue;
-        }
-        int64_t now_us = esp_timer_get_time();
+        uint32_t ticks = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(TICK_TIMEOUT_MS));
+        int64_t now_us = ticks ? tick_time_us() : esp_timer_get_time();
 
         if (down) {
-            // Sensor offline: every slot is lost. Retry recovery once a second.
+            // Sensor offline: every tick is a lost sample. Retry once a second.
             seq += ticks;
+            down_ticks += ticks;
             portENTER_CRITICAL(&s_st_lock);
             s_st.slots += ticks;
             s_st.down_slots += ticks;
@@ -213,14 +300,59 @@ static void sampler_task(void *arg)
             if (now_us - last_recovery_us >= RECOVERY_RETRY_US) {
                 last_recovery_us = now_us;
                 if (sensor_recover() == ESP_OK) {
+#if USE_DRDY
+                    // The sensor answering on I2C is not enough: it must also be
+                    // producing data-ready pulses again. With only the INT wire
+                    // unplugged, I2C works fine, so check for a real pulse first.
+                    // (Found on hardware: without this check the node flapped
+                    // offline/online ~6x per second.)
+                    ulTaskNotifyTake(pdTRUE, 0);  // drop stale pulses from before the reset
+                    if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(2 * TICK_TIMEOUT_MS)) == 0) {
+                        ESP_LOGW(TAG, "sensor answers on I2C but sends no data-ready pulses: "
+                                 "check the INT wire (GPIO%d)", CONFIG_PROJECT_MPU_INT_GPIO);
+                        continue;  // stay offline, retry in RECOVERY_RETRY_US
+                    }
+                    // Account for every slot since the last good read exactly once.
+                    // Pulses seen while down already advanced seq (down_ticks); the
+                    // rest is estimated from elapsed time. That makes the window task
+                    // see a gap, so no window spans the outage.
+                    int64_t resume_us = tick_time_us();
+                    int64_t gap_us = resume_us - last_good_us;
+                    uint32_t est = (uint32_t)((gap_us + PERIOD_US / 2) / PERIOD_US);
+                    uint32_t lost = est > down_ticks ? est - down_ticks : 0;
+                    if (lost == 0 && down_ticks == 0) lost = 1;
+                    seq += lost;
+                    last_good_us = resume_us;
+                    portENTER_CRITICAL(&s_st_lock);
+                    s_st.slots += lost;
+                    s_st.down_slots += lost;
+                    portEXIT_CRITICAL(&s_st_lock);
+#endif
                     down = false;
                     consec_errors = 0;
                     last_us = 0;  // don't measure a period across the outage
                     ESP_LOGI(TAG, "sensor back online, sampling resumed");
                 }
-                // Slots that passed during the blocking recovery are picked up
-                // by the next ulTaskNotifyTake() and counted as down_slots or overruns.
+                // Timer mode: slots that passed during the blocking recovery are
+                // picked up by the next ulTaskNotifyTake() and counted as overruns.
             }
+            continue;
+        }
+
+        if (ticks == 0) {
+#if USE_DRDY
+            down = true;
+            down_ticks = 0;
+            // No reset of last_recovery_us: the first attempt is immediate only if
+            // the previous one was over RECOVERY_RETRY_US ago (no retry storms).
+            portENTER_CRITICAL(&s_st_lock);
+            s_st.sensor_down++;
+            portEXIT_CRITICAL(&s_st_lock);
+            ESP_LOGE(TAG, "no data-ready pulse for %d ms: sensor offline (check the INT wire)",
+                     TICK_TIMEOUT_MS);
+#else
+            ESP_LOGW(TAG, "sample timer silent for %d ms", TICK_TIMEOUT_MS);
+#endif
             continue;
         }
 
@@ -239,10 +371,13 @@ static void sampler_task(void *arg)
         bool queued = false;
         if (err == ESP_OK) {
             consec_errors = 0;
+#if USE_DRDY
+            last_good_us = now_us;
+#endif
             queued = (xQueueSend(s_queue, &s, 0) == pdTRUE);
         } else if (++consec_errors >= MAX_CONSEC_ERRORS) {
             down = true;
-            last_recovery_us = 0;  // try a recovery on the next slot
+            down_ticks = 0;
             ESP_LOGE(TAG, "sensor offline after %d consecutive errors (last: %s)",
                      MAX_CONSEC_ERRORS, esp_err_to_name(err));
         }
@@ -253,6 +388,8 @@ static void sampler_task(void *arg)
         if (have_period) {
             if (period < s_st.period_min_us) s_st.period_min_us = period;
             if (period > s_st.period_max_us) s_st.period_max_us = period;
+            s_st.period_sum_us += period;
+            s_st.period_n++;
         }
         if (err == ESP_OK) {
             s_st.reads_ok++;
@@ -340,19 +477,25 @@ static void report(snapshot_t *prev, uint32_t windows, uint32_t win_discarded,
     cur.st = s_st;
     s_st.period_min_us = UINT32_MAX;
     s_st.period_max_us = 0;
+    s_st.period_sum_us = 0;
+    s_st.period_n = 0;
     console_task = s_console_task;
     portEXIT_CRITICAL(&s_st_lock);
 
     float dt = (cur.t_us - prev->t_us) / 1e6f;
-    float timer_hz = (cur.st.slots - prev->st.slots) / dt;
+    float tick_hz = (cur.st.slots - prev->st.slots) / dt;   // timer or sensor data-ready rate
     float read_hz = (cur.st.reads_ok - prev->st.reads_ok) / dt;
 
+    /* Jitter is measured against the MEASURED mean period, not the nominal one:
+     * with data-ready sampling the rate is the sensor's own clock (a few % off
+     * 1 kHz), which is a constant offset, not jitter. */
     uint32_t pmin = cur.st.period_min_us == UINT32_MAX ? 0 : cur.st.period_min_us;
     uint32_t pmax = cur.st.period_max_us;
+    uint32_t pmean = cur.st.period_n ? (uint32_t)(cur.st.period_sum_us / cur.st.period_n) : 0;
     uint32_t jitter = 0;
     if (pmax != 0) {
-        uint32_t lo = PERIOD_US > pmin ? PERIOD_US - pmin : 0;
-        uint32_t hi = pmax > PERIOD_US ? pmax - PERIOD_US : 0;
+        uint32_t lo = pmean > pmin ? pmean - pmin : 0;
+        uint32_t hi = pmax > pmean ? pmax - pmean : 0;
         jitter = lo > hi ? lo : hi;
     }
 
@@ -360,10 +503,10 @@ static void report(snapshot_t *prev, uint32_t windows, uint32_t win_discarded,
     sensor_get_diag(&d);
     unsigned console_hwm = console_task ? (unsigned)uxTaskGetStackHighWaterMark(console_task) : 0u;
 
-    ESP_LOGI("stats", "target=%dHz timer=%.1fHz read=%.1fHz period=%" PRIu32 "..%" PRIu32
-             "us jitter=%" PRIu32 "us | dropped=%" PRIu32 " overruns=%" PRIu32
+    ESP_LOGI("stats", "target=%dHz tick=%.1fHz read=%.1fHz period=%" PRIu32 "..%" PRIu32
+             "us mean=%" PRIu32 "us jitter=%" PRIu32 "us | dropped=%" PRIu32 " overruns=%" PRIu32
              " read_err=%" PRIu32 " q_peak=%" PRIu32 "/%d",
-             SAMPLE_RATE_HZ, timer_hz, read_hz, pmin, pmax, jitter,
+             SAMPLE_RATE_HZ, tick_hz, read_hz, pmin, pmax, pmean, jitter,
              cur.st.dropped, cur.st.overruns, cur.st.read_errors, *q_peak, QUEUE_LEN);
     ESP_LOGI("health", "src=%s windows=%" PRIu32 " discarded=%" PRIu32 " gap_samples=%" PRIu32
              " | down=%" PRIu32 " down_slots=%" PRIu32 " recov=%" PRIu32
@@ -497,6 +640,7 @@ esp_err_t pipeline_start(void)
         return ESP_ERR_NO_MEM;
     }
 
+#if !USE_DRDY
     const esp_timer_create_args_t args = {
         .callback = timer_cb,
         .dispatch_method = ESP_TIMER_TASK,
@@ -509,9 +653,12 @@ esp_err_t pipeline_start(void)
     if (err != ESP_OK) {
         return err;
     }
+#endif
+    // (DRDY mode: the sampler task installs the GPIO interrupt itself, on core 1.)
 
-    ESP_LOGI(TAG, "Started: %d Hz, window=%d, queue=%d, label=%s, source=%s%s",
+    ESP_LOGI(TAG, "Started: %d Hz, window=%d, queue=%d, label=%s, source=%s%s, clock=%s",
              SAMPLE_RATE_HZ, WINDOW_SIZE, QUEUE_LEN, pipeline_label(), sensor_backend_name(),
-             sensor_is_simulated() ? " (SIMULATED)" : "");
+             sensor_is_simulated() ? " (SIMULATED)" : "",
+             USE_DRDY ? "sensor data-ready" : "esp_timer");
     return ESP_OK;
 }

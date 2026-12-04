@@ -149,15 +149,13 @@ void app_main(void)
         ESP_LOGW(TAG, "MOCK SENSOR: all output is simulated, not a hardware measurement");
     }
 
-    esp_err_t err = sensor_init();
-    if (err != ESP_OK) {
-        // Don't reboot-loop: stay up and keep printing the reason so it is
-        // visible in the monitor while you fix the wiring.
-        for (;;) {
-            ESP_LOGE(TAG, "Sensor init failed: %s. Fix the wiring and press RESET.",
-                     esp_err_to_name(err));
-            vTaskDelay(pdMS_TO_TICKS(3000));
-        }
+    // Don't reboot-loop and don't require RESET: keep retrying (sensor_init is
+    // safe to call again) and print the reason, so fixing the wiring is enough.
+    esp_err_t err;
+    while ((err = sensor_init()) != ESP_OK) {
+        ESP_LOGE(TAG, "Sensor init failed: %s. Check the wiring; retrying in 3 s.",
+                 esp_err_to_name(err));
+        vTaskDelay(pdMS_TO_TICKS(3000));
     }
 
     err = pipeline_start();

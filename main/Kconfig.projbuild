@@ -79,6 +79,20 @@ menu "TinyML PdM Node"
             default 0x68
             help
                 0x68 when AD0 is tied to GND, 0x69 when AD0 is tied to 3.3V.
+
+        config PROJECT_SAMPLING_DRDY
+            bool "Sample on the sensor's data-ready interrupt (INT pin)"
+            default y
+            help
+                Read the sensor exactly when it signals a new sample on its INT pin,
+                instead of on a free-running 1 kHz ESP32 timer. The two clocks are
+                not synchronised: with the timer, about 2.8 % of reads were measured
+                to return the previous sample again (duplicates). Requires the INT wire.
+
+        config PROJECT_MPU_INT_GPIO
+            int "INT (data-ready) GPIO"
+            depends on PROJECT_SAMPLING_DRDY
+            default 4
     endmenu
 
 endmenu

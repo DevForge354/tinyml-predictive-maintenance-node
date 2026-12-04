@@ -7,9 +7,16 @@ Put block diagrams, wiring photos, benchmark tables and design notes here.
 
 ## Design decisions (worth explaining in interviews)
 
-- **esp_timer instead of vTaskDelayUntil.** vTaskDelayUntil is limited to the 1 ms
-  tick, so tick slip becomes sampling jitter. The hardware timer only notifies the
-  task, which keeps the I2C read out of timer context.
+- **Sampling on the sensor's data-ready interrupt (measured, not assumed).** The first
+  design used a 1 kHz esp_timer (better than vTaskDelayUntil, which is tied to the RTOS
+  tick). On hardware it gave 2.8 % duplicate reads: the timer's ~190 us wobble against
+  the sensor's own update moment meant some reads came before the next sample. Switching
+  the clock to the sensor's INT pulse (GPIO ISR on core 1, timestamp in the ISR) gave
+  0 duplicates and 10 us jitter. The timer is kept for mock mode and as a fallback.
+- **Recovery must check the thing that actually failed.** An unplugged INT wire leaves
+  I2C working, so "sensor answers on I2C" is not proof of recovery. The first version
+  flapped offline/online 6x/s and over-counted the outage 12x. Now it waits for a real
+  data-ready pulse before resuming.
 - **Overrun detection via the notification count.** A count above 1 means missed
   slots. The sequence number skips ahead, so the loss is visible all the way to the CSV.
 - **Gap-free windows.** A window with a missing sample is not a uniform time

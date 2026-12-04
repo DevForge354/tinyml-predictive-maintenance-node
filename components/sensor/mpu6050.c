@@ -32,6 +32,8 @@ static const char *TAG = "mpu6050";
 #define REG_SMPLRT_DIV   0x19
 #define REG_CONFIG       0x1A
 #define REG_ACCEL_CONFIG 0x1C
+#define REG_INT_PIN_CFG  0x37
+#define REG_INT_ENABLE   0x38
 #define REG_ACCEL_XOUT_H 0x3B
 #define REG_PWR_MGMT_1   0x6B
 #define REG_WHO_AM_I     0x75
@@ -116,7 +118,16 @@ static esp_err_t configure(void)
     ESP_RETURN_ON_ERROR(write_verify(REG_PWR_MGMT_1, PWR_CLK_PLL_X, "wake"), TAG, "");
     vTaskDelay(pdMS_TO_TICKS(10));   // let the PLL settle
     ESP_RETURN_ON_ERROR(write_verify(REG_CONFIG, DLPF_CFG_184HZ, "DLPF"), TAG, "");
-    ESP_RETURN_ON_ERROR(write_verify(REG_SMPLRT_DIV, 0x00, "sample rate"), TAG, "");
+    // Internal rate = 1 kHz / (1 + SMPLRT_DIV) when the DLPF is on.
+    ESP_RETURN_ON_ERROR(write_verify(REG_SMPLRT_DIV,
+                                     (uint8_t)(1000 / CONFIG_PROJECT_SAMPLE_RATE_HZ - 1),
+                                     "sample rate"), TAG, "");
+#if CONFIG_PROJECT_SAMPLING_DRDY
+    // INT pin: active high, push-pull, 50 us pulse per new sample (no latch).
+    // The device reset above clears these, so they are re-applied on every recovery.
+    ESP_RETURN_ON_ERROR(write_verify(REG_INT_PIN_CFG, 0x00, "INT pin config"), TAG, "");
+    ESP_RETURN_ON_ERROR(write_verify(REG_INT_ENABLE, 0x01, "data-ready interrupt"), TAG, "");
+#endif
     ESP_RETURN_ON_ERROR(write_verify(REG_ACCEL_CONFIG, ACCEL_FS_4G, "range"), TAG, "");
     vTaskDelay(pdMS_TO_TICKS(5));    // allow the first samples through the filter
 
@@ -125,31 +136,49 @@ static esp_err_t configure(void)
     return ESP_OK;
 }
 
+/* Safe to call again after a failure: the bus and device handles are created
+ * once and reused, so app_main can simply retry until the sensor appears. */
 esp_err_t mpu6050_init(void)
 {
-    i2c_master_bus_config_t bus_cfg = {
-        .i2c_port = I2C_NUM_0,
-        .sda_io_num = CONFIG_PROJECT_I2C_SDA_GPIO,
-        .scl_io_num = CONFIG_PROJECT_I2C_SCL_GPIO,
-        .clk_source = I2C_CLK_SRC_DEFAULT,
-        .glitch_ignore_cnt = 7,
-        // Most GY-521 breakouts already have 4.7k pull-ups. The weak internal
-        // ones (about 45k) are enabled only as a fallback.
-        .flags.enable_internal_pullup = true,
-    };
-    ESP_RETURN_ON_ERROR(i2c_new_master_bus(&bus_cfg, &s_bus), TAG, "I2C bus create failed");
+    if (s_bus == NULL) {
+        i2c_master_bus_config_t bus_cfg = {
+            .i2c_port = I2C_NUM_0,
+            .sda_io_num = CONFIG_PROJECT_I2C_SDA_GPIO,
+            .scl_io_num = CONFIG_PROJECT_I2C_SCL_GPIO,
+            .clk_source = I2C_CLK_SRC_DEFAULT,
+            .glitch_ignore_cnt = 7,
+            // Most GY-521 breakouts already have 4.7k pull-ups. The weak internal
+            // ones (about 45k) are enabled only as a fallback.
+            .flags.enable_internal_pullup = true,
+        };
+        ESP_RETURN_ON_ERROR(i2c_new_master_bus(&bus_cfg, &s_bus), TAG, "I2C bus create failed");
+    }
 
-    ESP_RETURN_ON_ERROR(i2c_master_probe(s_bus, CONFIG_PROJECT_MPU6050_ADDR, 50), TAG,
+    // The ESP32 can reset while the sensor is mid-byte (reflash, RESET button,
+    // wires moved with power on). The sensor does not reset with it and can keep
+    // holding SDA low, so the first probe times out. This was seen on hardware
+    // after re-wiring. Clocking the bus free (9 SCL pulses) clears that state,
+    // so do it before giving up.
+    esp_err_t err = i2c_master_probe(s_bus, CONFIG_PROJECT_MPU6050_ADDR, 50);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "probe failed (%s), clearing the I2C bus and retrying", esp_err_to_name(err));
+        i2c_master_bus_reset(s_bus);
+        err = i2c_master_probe(s_bus, CONFIG_PROJECT_MPU6050_ADDR, 50);
+    }
+    ESP_RETURN_ON_ERROR(err, TAG,
                         "No device at 0x%02X. Check wiring: SDA=GPIO%d, SCL=GPIO%d, VCC=3.3V, GND",
                         CONFIG_PROJECT_MPU6050_ADDR, CONFIG_PROJECT_I2C_SDA_GPIO,
                         CONFIG_PROJECT_I2C_SCL_GPIO);
 
-    i2c_device_config_t dev_cfg = {
-        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
-        .device_address = CONFIG_PROJECT_MPU6050_ADDR,
-        .scl_speed_hz = CONFIG_PROJECT_I2C_FREQ_HZ,
-    };
-    ESP_RETURN_ON_ERROR(i2c_master_bus_add_device(s_bus, &dev_cfg, &s_dev), TAG, "add device failed");
+    if (s_dev == NULL) {
+        i2c_device_config_t dev_cfg = {
+            .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+            .device_address = CONFIG_PROJECT_MPU6050_ADDR,
+            .scl_speed_hz = CONFIG_PROJECT_I2C_FREQ_HZ,
+        };
+        ESP_RETURN_ON_ERROR(i2c_master_bus_add_device(s_bus, &dev_cfg, &s_dev), TAG,
+                            "add device failed");
+    }
 
     ESP_RETURN_ON_ERROR(configure(), TAG, "configuration failed");
     ESP_LOGI(TAG, "Configured and verified: +-4 g, DLPF 184 Hz, I2C %d Hz",

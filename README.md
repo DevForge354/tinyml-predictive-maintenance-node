@@ -16,7 +16,9 @@ TinyML model. It publishes only fault events and a health score over MQTT.
 
  core 1                                     core 0
  ------                                     ------
- esp_timer 1 kHz --notify--> [sampler]      [window task] --> UART driver (16 KB TX ring)
+ MPU INT (data-ready, ~1 kHz)
+   -> GPIO4 ISR --notify--> [sampler]       [window task] --> UART driver (16 KB TX ring)
+   (mock: 1 kHz esp_timer)
                               | read accel        ^   format + CRC32       | 921600 baud
                               | timestamp         |                        v
                               +--- queue (512) ---+                 PC: tools/log_to_csv.py
@@ -33,7 +35,7 @@ TinyML model. It publishes only fault events and a health score over MQTT.
 | SDA     | GPIO21       | configurable in menuconfig |
 | SCL     | GPIO22       | configurable in menuconfig |
 | AD0     | GND          | address 0x68 (0x69 if tied to 3V3) |
-| INT     | not connected | see Known limitations |
+| INT     | GPIO4        | data-ready interrupt (sampling clock), configurable in menuconfig |
 
 Mount the sensor rigidly on the fan body, not a blade. Power the fan from a
 separate USB port or power bank. Keep I2C wires short (under 20 cm).
@@ -94,7 +96,10 @@ MPU6050 settings (fixed in `mpu6050.c`): +-4 g range (8192 LSB/g), DLPF 184 Hz
 
 | Element | Design | Why |
 |---------|--------|-----|
-| Clock | 1 ms periodic `esp_timer` -> task notification | microsecond resolution, not tied to the RTOS tick |
+| Clock (real sensor) | the sensor's **data-ready pulse** on INT -> GPIO ISR on core 1 -> task notification; timestamp taken in the ISR | every read is a fresh sample: measured `dup` went from 28/s with a free-running timer to 0, jitter from 196 us to 10 us |
+| Clock (mock, or `SAMPLING_DRDY=n`) | 1 ms periodic `esp_timer` -> task notification | microsecond resolution, not tied to the RTOS tick |
+| No data-ready pulse for 20 ms | sensor offline; on recovery, wait for a real pulse before resuming | an unplugged INT wire is detected in 20 ms and named in the log |
+| Startup | probe, then on failure clear the I2C bus (9 SCL pulses) and retry; init retried every 3 s | a sensor left holding SDA low after an ESP32 reset no longer blocks boot |
 | Sampler | core 1, priority 22, never blocks on the queue | acquisition is isolated from logging and from Wi-Fi on core 0 |
 | Missed ticks | notification count > 1 -> `overruns`, seq skips ahead | losses stay visible downstream |
 | Timestamps | `esp_timer_get_time()` just before each read | measured, not assumed |
@@ -156,15 +161,15 @@ Naming convention: `data/raw/<source>_<label>_<session>.csv`, for example `mock_
 Every 5 s the firmware prints two lines:
 
 ```
-I (10345) stats: target=1000Hz timer=1000.0Hz read=1000.0Hz period=990..1010us jitter=10us | dropped=0 overruns=0 read_err=0 q_peak=40/512
+I (10345) stats: target=1000Hz tick=999.2Hz read=999.2Hz period=999..1010us mean=1000us jitter=10us | dropped=0 overruns=0 read_err=0 q_peak=160/512
 I (10345) health: src=mpu6050 windows=19 discarded=0 gap_samples=0 | down=0 down_slots=0 recov=0 i2c_err=0 dup=3 sat=0 stuck=0 | stack_free sampler=2900 window=2700 console=3100
 ```
 *(illustrative values, not a measurement)*
 
 | Field | Healthy | If not |
 |-------|---------|--------|
-| timer / read | about 1000 Hz | read < timer means sensor errors |
-| period, jitter | close to 1000 us | sampler being delayed |
+| tick / read | about 1000 Hz (data-ready: the sensor's own rate, measured 999.2 Hz) | read < tick means sensor errors. Note: the report in which an outage ends shows an inflated tick rate, because the lost slots are counted all at once |
+| period, mean, jitter | jitter is measured against the *measured* mean period | sampler being delayed |
 | dropped | 0 | window task too slow (queue full) |
 | overruns | 0 | sampler missed timer ticks |
 | read_err, i2c_err | 0 | wiring, pull-ups, loose jumper |
@@ -185,7 +190,7 @@ I (10345) health: src=mpu6050 windows=19 discarded=0 gap_samples=0 | down=0 down
 | Logger validation (CRC, label, source, gaps) | **passed** (replay test) |
 | Sample rate, jitter, drops on a real ESP32 (mock sensor) | **hardware-tested**, see below |
 | Runtime `status` / `label` commands | **hardware-tested** (label switch also switches mock mode) |
-| MPU6050 init, recovery after unplugging | **not yet tested on hardware** |
+| MPU6050 init, recovery after unplugging | **hardware-tested**, see below |
 
 #### Hardware result: mock sensor, ESP32-D0WD-V3 @ 240 MHz (2026-12-03)
 
@@ -206,16 +211,55 @@ At 115200 the UART could not carry the ~20 KB/s raw stream: the read rate fell t
 with 38 missed samples/s, period 16..2366 us, and about half of all windows discarded (the
 gap detection caught every one). Fixed in `sdkconfig.defaults`.
 
+#### Hardware result: real sensor at rest on a table (2026-12-03)
+
+The board sold as "MPU6050" reports `WHO_AM_I = 0x70`, i.e. an **MPU6500** (common on
+GY-521 clones). Its accel registers are compatible, so it passes the allow-list.
+
+| Metric | Measured |
+|--------|----------|
+| Rate / overruns / read errors | 1000.0 Hz / 0 / 0 (40 s) |
+| Mean at rest (x, y, z) | -0.071, +0.052, +1.036 g (uncalibrated offset + tilt) |
+| Noise (std) per axis | 4.4 / 4.4 / 5.9 mg, consistent with the MPU6500 datasheet |
+| **Duplicate reads** | **~28/s (2.8 %)**: the sensor clock is slower than the 1 kHz ESP32 timer (Known limitation 1) |
+| Lines failing CRC on the PC | about 1 in 150 (USB-UART at 921600), rejected by the logger |
+
+**Recovery test** (SDA pulled for about 6 s while running): detected after 20 failed reads
+(20 ms), retried once per second, recovered within 1 s of reconnecting, back to 1000 Hz
+with no reset. Missing samples were fully accounted for (6106 offline + 125 overrun during
+the blocking recovery + 20 failed reads), and only the one interrupted window was discarded.
+
+#### Hardware result: data-ready sampling (INT -> GPIO4), at rest (2026-12-04)
+
+| Metric | Free-running timer | **Data-ready interrupt** |
+|--------|--------------------|--------------------------|
+| Duplicate reads | ~28/s (2.8 %) | **0** |
+| Sample period (min..max) | 803..1192 us | **999..1010 us** |
+| Jitter (vs measured mean) | ~196 us | **~10 us** |
+| Measured rate | 1000 Hz (ESP32 timer) | **999.2 Hz** (sensor clock) |
+| Overruns / drops / discarded windows (steady state, 40 s) | 0 / 0 / 0 | 0 / 0 / 0 |
+
+**INT-wire pull test** (INT unplugged for about 5 s while running): detected after 20 ms.
+Recovery was retried once per second. Each attempt found the sensor alive on I2C but
+without pulses, and the log said so. It came back online within 1 s of reconnecting,
+with 5268 missing samples counted (matching the 5.25 s outage) and 1 window discarded.
+Two bugs were found and fixed by this test: the node flapped offline/online about 6x/s
+because recovery checked I2C but not the pulses, and each flap re-counted the outage
+(64233 "missing" samples for a 4.5 s outage).
+
 ## Known limitations
 
-1. **Unsynchronised clocks.** The ESP32 timer and the MPU6050's internal 1 kHz
-   clock run independently, so occasionally the same sensor sample is read twice
-   (counted as `dup`), or one is skipped. The fix is to sample on the MPU6050's
-   data-ready INT pin or read its FIFO. That is planned if `dup` turns out to be
-   significant on hardware.
-2. **Timestamp = read time, not sensor time.** The true sampling instant is
-   unknown within about 1 ms, plus the DLPF's 2 ms group delay. That is fine for
-   spectra, but it is not phase-accurate.
+1. **~~Unsynchronised clocks~~: resolved (2026-12-04).** With a free-running 1 kHz
+   ESP32 timer, 2.8 % of reads returned the previous sample again. The sensor's
+   rate is in fact 999.2 Hz, so the cause was not a rate mismatch: it was the
+   timer's ~190 us wobble against the moment the sensor updates. Sampling now runs on
+   the data-ready interrupt: 0 duplicates and 10 us jitter in steady state. The
+   timer mode is kept as a fallback (`CONFIG_PROJECT_SAMPLING_DRDY=n`).
+2. **Timestamp = interrupt time + filter delay.** In data-ready mode the timestamp is
+   taken in the ISR, within microseconds of the sample becoming ready, but the sensor's
+   low-pass filter adds a fixed ~2 ms group delay. That is fine for spectra.
+   The first ~5 pulses after boot arrive before the ISR is installed and show up as
+   `overruns=5` (before the first window, so no data is affected).
 3. **The mock is a model, not a measurement.** Real fan signatures will differ.
    Train and evaluate on real recordings, and use mock data only for pipeline testing.
 4. When a recovery attempt **succeeds**, the timer slots that passed during it
