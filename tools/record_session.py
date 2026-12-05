@@ -7,6 +7,12 @@ saves each class to data/raw/<source>_<label>_<session>.csv.
 
 Usage:
     python tools/record_session.py --port COM7 --windows 150 --session day1
+    python tools/record_session.py --port COM7 --windows 150 --rounds 3 --settle 10 --session day1
+
+With --rounds R, each class is recorded in R blocks of windows/R, in rotation
+(normal, imbalance, loose, normal, ...), all appended to the same per-class CSV.
+Motor speed drifts as it warms up; rotating the classes spreads that drift over
+every class so a model cannot learn "time of recording" instead of the fault.
 
 Close `idf.py monitor` first; only one program can open the serial port.
 """
@@ -83,6 +89,8 @@ def parse_args():
     p.add_argument("--port", required=True, help="Serial port, e.g. COM7 or /dev/ttyUSB0")
     p.add_argument("--baud", type=int, default=921600, help="Must match CONFIG_ESP_CONSOLE_UART_BAUDRATE")
     p.add_argument("--windows", type=int, default=150, help="Valid windows to record per class (default: 150)")
+    p.add_argument("--rounds", type=int, default=1,
+                   help="Split each class into this many rotating blocks (default: 1)")
     p.add_argument("--settle", type=float, default=3.0,
                    help="Seconds to discard DATA lines after each label switch (default: 3)")
     p.add_argument("--session", default=default_session,
@@ -97,6 +105,22 @@ def main():
         sys.exit("--windows must be > 0")
     if args.settle < 0:
         sys.exit("--settle must be >= 0")
+    if not 1 <= args.rounds <= args.windows:
+        sys.exit("--rounds must be between 1 and --windows")
+
+    # Refuse to append to an earlier run of the same session: after a board reset
+    # window_id restarts at 0, so two runs in one file would collide.
+    if os.path.isdir(args.out_dir):
+        old = sorted(f for f in os.listdir(args.out_dir)
+                     if f.endswith(f"_{args.session}.csv")
+                     and any(f"_{lbl}_" in f for lbl in LABELS))
+        if old:
+            sys.exit(f"Session '{args.session}' already has files in {args.out_dir}: "
+                     f"{', '.join(old)}. Use a new --session name, or delete them first.")
+
+    # Block sizes per round, e.g. 150 windows / 4 rounds -> 38, 38, 37, 37.
+    blocks = [args.windows // args.rounds + (1 if r < args.windows % args.rounds else 0)
+              for r in range(args.rounds)]
 
     try:
         import serial
@@ -104,31 +128,41 @@ def main():
         sys.exit("pyserial is missing: run  pip install pyserial")
 
     ser = serial.Serial(args.port, args.baud, timeout=0.5, write_timeout=2)
-    print(f"Connected to {args.port} @ {args.baud} baud (session={args.session}, target={args.windows} windows/class)")
+    print(f"Connected to {args.port} @ {args.baud} baud (session={args.session}, "
+          f"target={args.windows} windows/class in {args.rounds} round(s))")
 
-    results = []
+    saved = {lbl: 0 for lbl in LABELS}
+    paths = {lbl: None for lbl in LABELS}
     ack_failed = False
+    stopped = False
     try:
-        for label in LABELS:
-            input(f"\nSet up {label.upper()}, press Enter (or Ctrl+C to abort): ")
-            if not switch_label(ser, label):
-                print(f"Firmware did not confirm 'label {label}'. "
-                      "Is the firmware flashed and the port correct?", file=sys.stderr)
-                ack_failed = True
-                break
-            settle_stream(ser, args.settle)
-            counts, gaps, out_path = record_windows(
-                iter_serial_lines(ser),
-                expected_label=label,
-                out_path_fn=lambda src, lbl=label: os.path.join(
-                    args.out_dir, f"{src}_{lbl}_{args.session}.csv"
-                ),
-                target_windows=args.windows,
-            )
-            print_summary(counts, gaps)
-            results.append((label, counts["saved"], out_path))
-            if counts["saved"] < args.windows:
-                print(f"Stopped early ({counts['saved']}/{args.windows} windows for {label}).")
+        for r, block in enumerate(blocks):
+            for label in LABELS:
+                prefix = f"Round {r + 1}/{args.rounds}: " if args.rounds > 1 else ""
+                input(f"\n{prefix}Set up {label.upper()} ({block} windows), "
+                      "press Enter (or Ctrl+C to abort): ")
+                if not switch_label(ser, label):
+                    print(f"Firmware did not confirm 'label {label}'. "
+                          "Is the firmware flashed and the port correct?", file=sys.stderr)
+                    ack_failed = True
+                    break
+                settle_stream(ser, args.settle)
+                counts, gaps, out_path = record_windows(
+                    iter_serial_lines(ser),
+                    expected_label=label,
+                    out_path_fn=lambda src, lbl=label: os.path.join(
+                        args.out_dir, f"{src}_{lbl}_{args.session}.csv"
+                    ),
+                    target_windows=block,
+                )
+                print_summary(counts, gaps)
+                saved[label] += counts["saved"]
+                paths[label] = paths[label] or out_path
+                if counts["saved"] < block:
+                    print(f"Stopped early ({counts['saved']}/{block} windows for {label}).")
+                    stopped = True
+                    break
+            if ack_failed or stopped:
                 break
     except KeyboardInterrupt:
         print("\nSession aborted by user.")
@@ -137,18 +171,17 @@ def main():
 
     print("\nSession summary:")
     saved_paths = []
-    for label, saved, path in results:
-        print(f"  {label:10s}: {saved:4d} windows -> {path or '(none)'}")
-        if path and saved > 0:
+    for label in LABELS:
+        path = paths[label]
+        print(f"  {label:10s}: {saved[label]:4d} windows -> {path or '(none)'}")
+        if path and saved[label] > 0:
             saved_paths.append(path)
 
     if saved_paths:
         print("\nInspect with:")
         print(f"  python tools/inspect_data.py {' '.join(saved_paths)}")
 
-    all_done = (not ack_failed
-                and len(results) == len(LABELS)
-                and all(saved >= args.windows for _, saved, _ in results))
+    all_done = not ack_failed and all(saved[lbl] >= args.windows for lbl in LABELS)
     return 0 if all_done else 1
 
 

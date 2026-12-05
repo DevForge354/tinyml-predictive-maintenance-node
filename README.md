@@ -4,10 +4,11 @@ An ESP32 node that listens to a fan's vibration with an MPU6050 accelerometer an
 classifies its health on-device (**normal / imbalance / loose mount**) with a
 TinyML model. It publishes only fault events and a health score over MQTT.
 
-> **Status: Week 1, data acquisition.** Sampling, windowing, sensor fault handling
-> and the dataset logger are done. Features, inference and uplink are stubs.
-> All results so far are **compile-tested only**; nothing has been measured on
-> hardware yet (see [Performance metrics](#performance-metrics)).
+> **Status: Week 2, real-data collection.** Sampling, windowing, sensor fault handling,
+> runtime labelling and the dataset tools are done and **hardware-tested** on an ESP32
+> with an MPU6500 and a small DC motor; the three classes are distinguishable on the
+> real rig (see [Performance metrics](#performance-metrics)). Features, inference and
+> uplink are not implemented yet.
 
 ## Block diagram
 
@@ -37,8 +38,11 @@ TinyML model. It publishes only fault events and a health score over MQTT.
 | AD0     | GND          | address 0x68 (0x69 if tied to 3V3) |
 | INT     | GPIO4        | data-ready interrupt (sampling clock), configurable in menuconfig |
 
-Mount the sensor rigidly on the fan body, not a blade. Power the fan from a
-separate USB port or power bank. Keep I2C wires short (under 20 cm).
+Mount the sensor rigidly on the base the motor is fixed to, 3-5 cm from the motor:
+not on the motor itself (its electrical noise froze the sensor) and never on a blade.
+Power the motor from a separate USB charger, never from the ESP32. Keep I2C wires
+short and away from the motor wires. Full rig description in
+[docs/DATA_PROTOCOL.md](docs/DATA_PROTOCOL.md).
 
 ## Project layout
 
@@ -128,12 +132,16 @@ Record all three classes in one session without re-flashing (recommended):
 
 ```
 pip install pyserial numpy matplotlib
-python tools/record_session.py --port COM7 --windows 150 --session day1
+python tools/record_session.py --port COM7 --windows 150 --rounds 3 --settle 10 --session day1
 ```
 
 After each label switch the script discards `--settle` seconds of data (default 3 s)
-so fan spin-up is never recorded, and it stops with an error if the firmware does not
-confirm the label switch. Host test: `python tools/test_record_session.py`.
+so motor spin-up is never recorded, and it stops with an error if the firmware does not
+confirm the label switch. `--rounds 3` records the classes in rotating blocks
+(normal, imbalance, loose, three times over), because the motor's speed drifts as it
+warms up and one long block per class would tie each class to its own speed range.
+The script refuses a `--session` name that already has files. Host test:
+`python tools/test_record_session.py`.
 
 Or record a single class:
 
@@ -145,7 +153,7 @@ Inspect counts, time series, and average 0-500 Hz Hann-windowed FFT spectra
 (saved to `docs/figures/`):
 
 ```
-python tools/inspect_data.py data/raw/mpu6050_*_day1.csv
+python tools/inspect_data.py "data/raw/mpu6050_*_day1.csv"
 ```
 
 The logger **rejects** windows with a bad CRC, malformed lines, a label that
@@ -191,6 +199,7 @@ I (10345) health: src=mpu6050 windows=19 discarded=0 gap_samples=0 | down=0 down
 | Sample rate, jitter, drops on a real ESP32 (mock sensor) | **hardware-tested**, see below |
 | Runtime `status` / `label` commands | **hardware-tested** (label switch also switches mock mode) |
 | MPU6050 init, recovery after unplugging | **hardware-tested**, see below |
+| Classes distinguishable on the real motor | **hardware-tested** (short test, 55 windows per class), see below |
 
 #### Hardware result: mock sensor, ESP32-D0WD-V3 @ 240 MHz (2026-12-03)
 
@@ -247,6 +256,38 @@ Two bugs were found and fixed by this test: the node flapped offline/online abou
 because recovery checked I2C but not the pulses, and each flap re-counted the outage
 (64233 "missing" samples for a 4.5 s outage).
 
+#### Hardware result: the three classes on the real motor (2026-12-05)
+
+Rig: small brushed DC motor with a 4-blade propeller, taped to a box lid, powered from a
+separate 5 V USB charger. MPU on the lid 3-5 cm from the motor (see
+[docs/DATA_PROTOCOL.md](docs/DATA_PROTOCOL.md)). 15 s per condition, 55-56 CRC-valid
+windows each, 0 clipping, at most 1 I2C error per run.
+
+| Feature | Motor off | normal | imbalance | loose |
+|---|---|---|---|---|
+| RMS, z | 8 mg | 460 mg | 935 mg | 430 mg |
+| 1X peak (rotation), z | – | 876 mg @ 86 Hz | **1969 mg** @ 74 Hz | 556 mg @ 102 Hz |
+| 2X / 1X, y | – | 0.21 | 0.54 | **1.04** |
+| Energy above 150 Hz, y | – | 9 % | 48 % | **71 %** |
+| Kurtosis, y | – | 1.66 | 1.99 | **3.17** |
+
+The signatures match vibration theory: imbalance raises the once-per-revolution (1X)
+peak, looseness adds harmonics and impacts. This is a short check, not the dataset.
+
+Three problems found while setting up the rig:
+1. **Motor noise froze the sensor.** With the MPU taped on the motor, it stopped
+   answering on I2C as soon as the motor ran, and stayed frozen after the motor
+   stopped, until a power cycle. Diagnosis: motor off with nothing touched gave no
+   recovery; a USB replug with no wire touched recovered it, so it was a lock-up, not a
+   loose wire. Fix: the sensor moved to the base 3-5 cm away, with its wires routed
+   away from the motor wires. After that, 0 freezes with the motor running.
+2. **A heavy imbalance weight changed the speed, not just the balance.** It clipped
+   the sensor at +-4 g (`sat=174` in 10 s) and dragged the motor from ~102 to ~47 Hz.
+   A model would learn "slow = imbalance". A small weight halfway along a blade keeps
+   `sat=0` and doubles the 1X peak.
+3. **The motor speed drifts** (~102 Hz cold, ~86 Hz warm), so the classes are recorded
+   in rotating blocks after a warm-up (`record_session.py --rounds`).
+
 ## Known limitations
 
 1. **~~Unsynchronised clocks~~: resolved (2026-12-04).** With a free-running 1 kHz
@@ -270,6 +311,14 @@ because recovery checked I2C but not the pulses, and each flap re-counted the ou
    that core with the UART output. At 921600 baud the residual jitter is about 190 us.
    Options if it matters: `ESP_TIMER_ISR` dispatch, or turning raw streaming off
    (planned for Phase 3).
+6. **I2C errors are only partly detected.** A failed transfer is caught, but a read
+   corrupted on the wire that still completes is not: the USB CRC only protects the
+   ESP32-to-PC link. With bad wiring (before the rig was fixed), this let readings of
+   -4 g / +4 g through with the sensor at rest. With good wiring none were seen.
+7. **Recovery cannot un-freeze a locked-up sensor.** An I2C bus reset does not help
+   when the MPU itself has locked up (motor noise); only cutting its power does.
+   A possible improvement is to power the MPU from a GPIO so the firmware can
+   power-cycle it.
 
 ## Roadmap
 

@@ -17,6 +17,13 @@ Put block diagrams, wiring photos, benchmark tables and design notes here.
   I2C working, so "sensor answers on I2C" is not proof of recovery. The first version
   flapped offline/online 6x/s and over-counted the outage 12x. Now it waits for a real
   data-ready pulse before resuming.
+- **Sensor placement decided by measurement.** On the motor body the signal is
+  strongest, but the brushed motor's noise locked up the MPU (a power cycle was the
+  only cure, which ruled out a loose wire). On the base 3-5 cm away: no lock-ups,
+  and the 1X peak is still about 40x the noise floor.
+- **Recording order is part of the experiment design.** The motor speed drifts
+  ~15 % as it warms, so the classes are recorded in rotating blocks after a warm-up.
+  Otherwise a model could separate the classes by speed (i.e. by time) instead of by fault.
 - **Overrun detection via the notification count.** A count above 1 means missed
   slots. The sequence number skips ahead, so the loss is visible all the way to the CSV.
 - **Gap-free windows.** A window with a missing sample is not a uniform time

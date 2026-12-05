@@ -134,6 +134,39 @@ class RecordSessionHostTests(unittest.TestCase):
                 self.assertEqual(window_ids, [100, 101, 102],
                                  f"expected only post-settle windows, got {window_ids}")
 
+    def test_rounds_rotate_classes_and_append_blocks(self):
+        clock = FakeClock()
+        fake_ser = FakeSerial(clock, ack=True, step_s=0.25, spinup_windows=0, post_windows=4)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rc, out, err = self._run_main(
+                fake_ser, clock,
+                ["record_session.py", "--port", "COM99", "--windows", "5", "--rounds", "2",
+                 "--settle", "0", "--session", "rounds_test", "--out-dir", tmp],
+            )
+            self.assertEqual(rc, 0, f"stderr={err}\nstdout={out}")
+            # Rotation: every class once per round, in order.
+            self.assertEqual(fake_ser.tx, ["label normal", "label imbalance", "label loose"] * 2)
+            for lbl in ("normal", "imbalance", "loose"):
+                with open(os.path.join(tmp, f"mock_{lbl}_rounds_test.csv"), newline="") as f:
+                    rows = list(csv.DictReader(f))
+                # 5 windows split 3 + 2, 4 samples each, one header only.
+                self.assertEqual(len(rows), 5 * 4, lbl)
+                self.assertIn(f"{lbl:10s}:    5 windows", out)
+
+    def test_refuses_to_reuse_existing_session(self):
+        clock = FakeClock()
+        fake_ser = FakeSerial(clock, ack=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            open(os.path.join(tmp, "mpu6050_normal_day1.csv"), "w").close()
+            with self.assertRaises(SystemExit) as cm:
+                self._run_main(
+                    fake_ser, clock,
+                    ["record_session.py", "--port", "COM99", "--session", "day1", "--out-dir", tmp],
+                )
+            self.assertIn("already has files", str(cm.exception.code))
+            self.assertEqual(fake_ser.tx, [])
+
     def test_missing_ack_retries_and_exits_nonzero(self):
         clock = FakeClock()
         fake_ser = FakeSerial(clock, ack=False, step_s=0.5)

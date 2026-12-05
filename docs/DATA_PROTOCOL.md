@@ -1,120 +1,93 @@
 # Real-Data Collection Protocol
 
-This document defines how to record reproducible, separable vibration datasets
-from the USB fan + MPU6050 node across multiple sessions. Follow this protocol
-whenever recording `mpu6050` data so training and held-out evaluation sets
-reflect real fault signatures rather than mounting or session artifacts.
+How to record reproducible vibration datasets with the real MPU (`source=mpu6050`),
+so training and held-out test sets reflect the fault, not the mounting, the motor's
+warm-up or the time of recording. Every rule below comes from a problem seen on the
+real rig (see "Why" notes and the hardware results in the README).
 
-## 1. Hardware & Sensor Mounting
+## 1. Rig
 
-- **Sensor orientation**: Mount the MPU6050 breakout flat on top of the fan
-  motor housing or rigid shroud hub with **+Z pointing vertically upward**
-  (static gravity ~`+1.0 g` on `az_g`) and **X/Y in the horizontal plane**
-  (radial to the fan rotor). Keep the exact same orientation across every
-  class and every day.
-- **Rigid attachment**: Use thin double-sided acrylic/VHB tape or a zip-tie
-  against a flat rigid surface on the fan body — **never** on a blade, and
-  **never** dangling from jumper wires.
-- **Wire strain relief**: Keep I2C wires (`VCC`, `GND`, `SDA`, `SCL`) under
-  20 cm and tape/clip them onto the fan stand/neck with a gentle service loop so
-  cable tension neither injects broadband tug noise nor disconnects a jumper.
-- **Power**: Power the USB fan from a separate USB port or power bank rather
-  than sharing a noisy port with the ESP32 if possible.
+| Part | Setup |
+|---|---|
+| Motor | Small brushed DC motor with a 4-blade plastic propeller, taped flat to a rigid box lid |
+| Motor power | Samsung 5 V USB charger → USB-A to USB-C cable → TP4056 board, **input** holes (+/−, next to the USB-C port) → motor. B+/B−/OUT+/OUT− unused. Completely separate from the ESP32. |
+| Sensor | MPU6500 board taped flat **on the box, 3–5 cm from the motor, not on the motor** |
+| ESP32 | Taped down next to the box, USB to the laptop; USB cable taped so vibration cannot pull it |
 
-## 2. Fan Placement
+Rules:
+- **Sensor on the base, not on the motor.** *Why:* with the MPU taped on the motor,
+  the brushed motor's electrical noise froze the MPU (no I2C answer even after the
+  motor stopped; only a power cycle recovered it). On the base: 0 freezes, and
+  1X is still 300–900 mg, about 40× the noise floor.
+- **Route the MPU wires away from the motor power wires**, never crossing. Tape them
+  down along the box with a small slack loop near the MPU.
+- **Same orientation every session.** Mark the MPU's position and the direction of
+  its X arrow on the box.
+- **Wire check:** if a motor wire gets warm, unplug at once: something is shorted or
+  the propeller is blocked.
 
-- Place the fan squarely on a hard, flat desk/table surface. Do **not** place it
-  on a soft mousepad, cloth, or uneven stack of papers, which damps vibration
-  inconsistently across classes.
-- Keep the fan at least 20 cm from walls or clutter so airflow turbulence does
-  not vary between runs.
+## 2. Fault setups
 
-## 3. Fault Setups
+| Class | How | Must check |
+|---|---|---|
+| `normal` | Propeller with no weight, motor taped down tight | – |
+| `imbalance` | A small weight (rice-grain blob of Blu-Tack, or 2–3 layers of tape) **halfway along one blade**, taped over so it cannot fly off | `sat=0` in the health line, and the speed stays within ~15 % of normal |
+| `loose` | No weight. Peel back one tape strip holding the motor, or put a folded paper under one end and re-tape loosely, so the motor rocks/rattles slightly | The propeller cannot touch the box or wires; the motor cannot fall |
 
-Record all three classes (`normal`, `imbalance`, `loose`) in each session:
+*Why the weight is small:* a heavy weight (tested) clipped the sensor at ±4 g and
+dragged the motor from ~102 Hz to ~47 Hz. A model would then learn "slow =
+imbalance" instead of "1X grows = imbalance".
 
-1. **`normal`**
-   - Clean, undamaged blades; base seated firmly on all feet/pads; all stand
-     screws snug; unobstructed airflow.
-2. **`imbalance`**
-   - Stick a small strip of electrical or masking tape (or a tiny piece of
-     Blu-Tack) asymmetrically near the outer tip of **one** fan blade.
-   - Check clearance by spinning the blade by hand first so it never strikes
-     the shroud.
-   - Verify `sat=0` in the `health:` log line (vibration stays within `±4 g`).
-   - Physics check: imbalance creates a once-per-revolution radial force, so the
-     FFT should show a clear **1X** peak increase on `ax_g` / `ay_g`.
-3. **`loose`**
-   - Introduce controlled mechanical looseness in the fan mount/stand — for
-     example: back off the neck/base pivot screw by ~0.5–1 turn so the head can
-     vibrate/chatter slightly, **or** place a thin rigid shim (~1 mm) under one
-     corner of the base so the fan rocks/rattles slightly while running.
-   - Do **not** loosen the MPU6050's own tape/mount relative to the motor body
-     if you want to measure structural rattle rather than sensor detachment;
-     keep the sensor bonded to the fan housing so it captures the housing rattle.
-   - Physics check: looseness produces harmonics (`2X`, `3X`, `4X`), possible
-     sub-harmonics (`0.5X`), and impact/rattle energy (often prominent on `az_g`).
+Expected signatures (measured, Test 4, 55 windows each):
 
-## 4. Controlled Variation (Avoiding Overfitting)
+| | normal | imbalance | loose |
+|---|---|---|---|
+| 1X peak, z | 876 mg | **1969 mg** | 556 mg |
+| 2X/1X, y | 0.21 | 0.54 | **1.04** |
+| energy > 150 Hz, y | 9 % | 48 % | **71 %** |
+| kurtosis, y | 1.66 | 1.99 | **3.17** |
 
-A model trained on one exact tape weight and one exact fan speed can memorize a
-single amplitude or frequency bin instead of the fault mechanism. Within each
-150-window class recording, split windows across realistic operating variations:
+## 3. Speed drift: warm-up and rotating blocks
 
-| Class | Variation to include across the 150 windows |
-|-------|---------------------------------------------|
-| `normal` | If the fan has multiple speeds (e.g. Low/Med/High), record ~50 windows per speed. Otherwise keep steady operation across 2–3 slightly shifted desk positions (lift and set back down). |
-| `imbalance` | Use **2–3 tape sizes/weights** (e.g., 1 layer small strip for ~75 windows, 2 layers or slightly larger strip for ~75 windows) and multiple fan speeds if available. Keep `sat=0`. |
-| `loose` | Use **2 looseness severities** (e.g., ~75 windows mildly loose / thin shim, ~75 windows noticeably rattling) and multiple fan speeds if available. |
+The motor speed drifts on its own: ~102 Hz cold, ~86 Hz after ~20 min of running.
+If each class is recorded in one long block, each class gets its own speed range and
+a model can learn the recording time instead of the fault. So:
 
-- After starting the fan or changing speed/setup, wait **15–30 seconds** for
-  RPM to stabilize before pressing Enter to record.
-- Note: if you pause between sub-variations inside one class, keep the recording
-  clean by either choosing a variation upfront per sub-run or pausing only when
-  prompted by `record_session.py`. (For sub-variations inside a single 150-window
-  class, you can either run `record_session.py` with `--windows 75` twice using
-  the same `--session` tag so `log_to_csv.py` appends cleanly, or record 150
-  windows at one chosen variation per session.)
+1. **Warm up:** run the motor (no weight) for **3 minutes** before recording.
+2. **Rotate the classes:** `--rounds 3` records normal → imbalance → loose three
+   times, 50 windows each time (about 13 s per block).
+3. **Settle:** `--settle 10` discards 10 s of data after each switch, while the
+   motor gets back to speed.
+4. To change setup between blocks: switch the motor off, change the weight/mount,
+   switch it on, then press Enter.
 
-## 5. Multi-Session Plan (Train vs. Held-Out Test)
+## 4. Sessions (train vs. held-out test)
 
-Record **at least 2 independent sessions on different days**:
+- **`day1`**: training set, 150 windows × 3 classes.
+- **`day2`** (a different day): held-out test set, 150 × 3. Remove the weight and
+  re-tape the motor in between, and recreate each fault from scratch, so day 2 tests
+  new setups rather than the exact day-1 tape.
+- Never reuse a session name: `record_session.py` refuses if files for that session
+  already exist (after a reset, `window_id` restarts at 0, and two runs in one file
+  would collide).
+- `mock` and `mpu6050` data are always in separate files and never mixed.
 
-- **Session 1 (`day1`)**: Training / cross-validation dataset (150 windows × 3 classes = 450 windows).
-- **Session 2 (`day2`)**: **Strictly held-out test dataset** (150 windows × 3 classes = 450 windows).
-  - Completely power down, remove the Day 1 tape/shim, and **re-create each
-    fault setup fresh on Day 2** (re-apply tape, re-adjust looseness, re-seat fan).
-  - This ensures Day 2 tests true generalization to fresh setups rather than
-    memorized Day 1 mounting geometry.
+## 5. Commands
 
-Never mix `mock` and `mpu6050` files (`log_to_csv.py` and `record_session.py`
-enforce separate `<source>_<label>_<session>.csv` files).
-
-## 6. Recording & Verification Commands
-
-Close `idf.py monitor` first, then run (replace `COM7` with your board's port):
+Close `idf.py monitor` first (only one program can open the port). On this PC the
+board is `COM3`.
 
 ```powershell
-# Day 1 session (records data/raw/mpu6050_<label>_day1.csv)
-python tools/record_session.py --port COM7 --windows 150 --session day1
-
-# Inspect counts, time series, and average 0-500 Hz FFT spectra
-python tools/inspect_data.py data/raw/mpu6050_*_day1.csv
+python tools/record_session.py --port COM3 --windows 150 --rounds 3 --settle 10 --session day1
+python tools/inspect_data.py "data/raw/mpu6050_*_day1.csv" --prefix day1_
 ```
 
-Repeat on a different day with `--session day2`:
+Day 2: same commands with `--session day2`.
 
-```powershell
-python tools/record_session.py --port COM7 --windows 150 --session day2
-python tools/inspect_data.py data/raw/mpu6050_*_day2.csv
-```
+### Acceptance checklist (per session)
 
-### Session Acceptance Checklist
-
-Before moving to feature extraction and training, confirm every item below:
-
-- [ ] `stats:` and `health:` logs during recording show `dropped=0`, `overruns=0`, `read_err=0`, `down=0`, `sat=0`, `stuck=0`.
-- [ ] All `stack_free` values (`sampler`, `window`, `console`) remain well above 512 bytes.
-- [ ] `record_session.py` reports `150` saved windows per class and `corrupt=0 malformed=0`.
-- [ ] `inspect_data.py` prints 150 windows for `normal`, `imbalance`, and `loose`.
-- [ ] The generated PNGs in `docs/figures/` show visible spectral differences across classes (especially `1X` radial growth in `imbalance` and harmonics/broadband rattle in `loose`).
+- [ ] `health:` lines while recording: `down=0`, `sat=0`, `stuck=0`; `i2c_err` at most a few
+- [ ] `stats:` lines: `dropped=0`; `overruns` stays at 5 (the startup value)
+- [ ] `record_session.py` reports 150 windows per class; `corrupt` at most a few
+      (USB CRC failures, about 1 in 50–150 windows, rejected correctly)
+- [ ] `inspect_data.py` spectra show the differences from the table in section 2
