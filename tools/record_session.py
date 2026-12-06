@@ -96,6 +96,9 @@ def parse_args():
     p.add_argument("--session", default=default_session,
                    help="Session tag for output filenames (default: current timestamp)")
     p.add_argument("--out-dir", default="data/raw", help="Output directory (default: data/raw)")
+    p.add_argument("--classes", nargs="+", choices=LABELS, default=list(LABELS),
+                   help="Record only these classes, e.g. to finish an interrupted session: "
+                        "--classes imbalance loose (default: all three)")
     return p.parse_args()
 
 
@@ -107,13 +110,15 @@ def main():
         sys.exit("--settle must be >= 0")
     if not 1 <= args.rounds <= args.windows:
         sys.exit("--rounds must be between 1 and --windows")
+    classes = [lbl for lbl in LABELS if lbl in args.classes]  # keep the standard order
 
-    # Refuse to append to an earlier run of the same session: after a board reset
-    # window_id restarts at 0, so two runs in one file would collide.
+    # Refuse to append to an earlier run of the same session/class: after a board
+    # reset window_id restarts at 0, so two runs in one file would collide. Files of
+    # classes not being recorded now are left alone (finishing a session is allowed).
     if os.path.isdir(args.out_dir):
         old = sorted(f for f in os.listdir(args.out_dir)
                      if f.endswith(f"_{args.session}.csv")
-                     and any(f"_{lbl}_" in f for lbl in LABELS))
+                     and any(f"_{lbl}_" in f for lbl in classes))
         if old:
             sys.exit(f"Session '{args.session}' already has files in {args.out_dir}: "
                      f"{', '.join(old)}. Use a new --session name, or delete them first.")
@@ -131,13 +136,13 @@ def main():
     print(f"Connected to {args.port} @ {args.baud} baud (session={args.session}, "
           f"target={args.windows} windows/class in {args.rounds} round(s))")
 
-    saved = {lbl: 0 for lbl in LABELS}
-    paths = {lbl: None for lbl in LABELS}
+    saved = {lbl: 0 for lbl in classes}
+    paths = {lbl: None for lbl in classes}
     ack_failed = False
     stopped = False
     try:
         for r, block in enumerate(blocks):
-            for label in LABELS:
+            for label in classes:
                 prefix = f"Round {r + 1}/{args.rounds}: " if args.rounds > 1 else ""
                 input(f"\n{prefix}Set up {label.upper()} ({block} windows), "
                       "press Enter (or Ctrl+C to abort): ")
@@ -171,7 +176,7 @@ def main():
 
     print("\nSession summary:")
     saved_paths = []
-    for label in LABELS:
+    for label in classes:
         path = paths[label]
         print(f"  {label:10s}: {saved[label]:4d} windows -> {path or '(none)'}")
         if path and saved[label] > 0:
@@ -181,7 +186,7 @@ def main():
         print("\nInspect with:")
         print(f"  python tools/inspect_data.py {' '.join(saved_paths)}")
 
-    all_done = not ack_failed and all(saved[lbl] >= args.windows for lbl in LABELS)
+    all_done = not ack_failed and all(saved[lbl] >= args.windows for lbl in classes)
     return 0 if all_done else 1
 
 

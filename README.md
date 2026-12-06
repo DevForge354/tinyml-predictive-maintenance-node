@@ -288,6 +288,48 @@ Three problems found while setting up the rig:
 3. **The motor speed drifts** (~102 Hz cold, ~86 Hz warm), so the classes are recorded
    in rotating blocks after a warm-up (`record_session.py --rounds`).
 
+#### Dataset: session day1 (2026-12-06)
+
+Recorded with a replacement motor of the same type (the first one burned out after the
+heavy-weight stall). 150 windows per class, all 450 gap-free, 2 clipped samples in total.
+
+![day1 average spectra](docs/figures/day1_fft_overlay.png)
+
+| | normal | imbalance | loose |
+|---|---|---|---|
+| Rotation speed (1X) | ~98 Hz | ~82 Hz | ~86 Hz |
+| 1X peak, y | 0.08 g | **0.68 g** | 0.18 g |
+| Signature | low, broad 1X | sharp 1X plus harmonics (164, 246, 328 Hz) | **0.5X (~43 Hz), 1.5X (~129 Hz), 2X (~172 Hz)**, broadband, kurtosis 4.0 vs 2.0 |
+
+Looseness showing half-order components (0.5X, 1.5X) is the textbook signature.
+Caveat: the speed differs by class (normal ran ~16 % faster), so a model could partly
+use speed. The held-out day2 session will show whether it generalises.
+
+#### Dataset: session day2, held-out test set (2026-12-06)
+
+Recorded the same day as day1, ~25 min later, after a full rebuild (motor and MPU re-taped,
+weight re-applied, looseness created differently). 150 windows per class, all gap-free,
+0 clipped samples.
+
+![day2 average spectra](docs/figures/day2_fft_overlay.png)
+
+| Feature | normal d1 / d2 | imbalance d1 / d2 | loose d1 / d2 |
+|---|---|---|---|
+| Rotation speed | 98 / 98 Hz | 82 / 82 Hz | 86 / **66 Hz** |
+| 1X peak, y | 84 / 294 mg | **676 / 761 mg** | 176 / 76 mg |
+| Kurtosis, y | 2.01 / 1.48 | 2.08 / 1.65 | **3.99 / 3.72** |
+
+What carries over between sessions: imbalance = a dominant 1X with harmonics; loose =
+impacts (kurtosis ~4) and broadband energy. What does not: the normal baseline's level
+(3.5x higher after re-taping) and the loose rotation speed (86 -> 66 Hz). Since speed
+alone would misclassify day2 loose, day2 is a meaningful test of whether a model learned
+the fault or the speed.
+
+Recording problems during day1: the sensor froze once more with the motor
+running (power cycle needed), and one partial run was recorded with the motor not
+spinning. Both were caught by checking the data before accepting it and moved to
+`data/raw/rejected/`; the session was finished with `record_session.py --classes`.
+
 ## Known limitations
 
 1. **~~Unsynchronised clocks~~: resolved (2026-12-04).** With a free-running 1 kHz

@@ -79,7 +79,7 @@ board is `COM3`.
 
 ```powershell
 python tools/record_session.py --port COM3 --windows 150 --rounds 3 --settle 10 --session day1
-python tools/inspect_data.py "data/raw/mpu6050_*_day1.csv" --prefix day1_
+python tools/inspect_data.py "data/raw/mpu6050_*_day1.csv" --prefix day1
 ```
 
 Day 2: same commands with `--session day2`.

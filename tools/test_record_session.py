@@ -167,6 +167,26 @@ class RecordSessionHostTests(unittest.TestCase):
             self.assertIn("already has files", str(cm.exception.code))
             self.assertEqual(fake_ser.tx, [])
 
+    def test_classes_finishes_an_interrupted_session(self):
+        clock = FakeClock()
+        fake_ser = FakeSerial(clock, ack=True, step_s=0.25, spinup_windows=0, post_windows=4)
+        with tempfile.TemporaryDirectory() as tmp:
+            # normal already recorded earlier in this session: must be allowed and untouched
+            done = os.path.join(tmp, "mock_normal_day1.csv")
+            with open(done, "w") as f:
+                f.write("keep me\n")
+            rc, out, err = self._run_main(
+                fake_ser, clock,
+                ["record_session.py", "--port", "COM99", "--windows", "3", "--settle", "0",
+                 "--session", "day1", "--out-dir", tmp, "--classes", "loose", "imbalance"],
+            )
+            self.assertEqual(rc, 0, f"stderr={err}\nstdout={out}")
+            self.assertEqual(fake_ser.tx, ["label imbalance", "label loose"])
+            with open(done) as f:
+                self.assertEqual(f.read(), "keep me\n")
+            for lbl in ("imbalance", "loose"):
+                self.assertTrue(os.path.exists(os.path.join(tmp, f"mock_{lbl}_day1.csv")))
+
     def test_missing_ack_retries_and_exits_nonzero(self):
         clock = FakeClock()
         fake_ser = FakeSerial(clock, ack=False, step_s=0.5)
