@@ -19,6 +19,7 @@ Thumbs.db
 __pycache__/
 *.pyc
 .venv/
+ml/.venv/
 
 # Recorded datasets can get large; commit only curated ones on purpose.
 data/raw/

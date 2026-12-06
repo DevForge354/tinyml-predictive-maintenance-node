@@ -4,11 +4,12 @@ An ESP32 node that listens to a fan's vibration with an MPU6050 accelerometer an
 classifies its health on-device (**normal / imbalance / loose mount**) with a
 TinyML model. It publishes only fault events and a health score over MQTT.
 
-> **Status: Week 2, real-data collection.** Sampling, windowing, sensor fault handling,
-> runtime labelling and the dataset tools are done and **hardware-tested** on an ESP32
-> with an MPU6500 and a small DC motor; the three classes are distinguishable on the
-> real rig (see [Performance metrics](#performance-metrics)). Features, inference and
-> uplink are not implemented yet.
+> **Status: Week 2, model generalisation in progress.** Sampling, windowing, sensor
+> fault handling, runtime labelling, dataset tools, feature extraction, session-split
+> training and int8 TFLite + C header export are done. The first model reaches 98 % in
+> cross-validation on its training session but only 65 % on a held-out session
+> (imbalance not recognised), so more recording sessions and orientation-independent
+> features come next, before on-device inference (Week 3).
 
 ## Block diagram
 
@@ -56,6 +57,7 @@ components/uplink/     (stub) Wi-Fi + MQTT
 tools/log_to_csv.py    serial -> validated, labeled CSV
 tools/record_session.py interactive 3-class session recorder (switches labels over UART)
 tools/inspect_data.py  window counts + time-series & 0-500 Hz FFT plots (docs/figures/)
+ml/                    feature extraction, session-split training, ablation & int8 export
 docs/                  design notes, code audit, and recording protocol (DATA_PROTOCOL.md)
 ```
 
@@ -330,6 +332,32 @@ running (power cycle needed), and one partial run was recorded with the motor no
 spinning. Both were caught by checking the data before accepting it and moved to
 `data/raw/rejected/`; the session was finished with `record_session.py --classes`.
 
+#### Phase 2B: feature extraction & held-out day2 evaluation (host-tested, 2026-12-06)
+
+Trained strictly on `day1` (450 windows; hyperparameters selected by 5-fold CV on `day1`
+only) and evaluated on the held-out rebuilt `day2` session (450 windows), using
+`ml/features.py` (42 `float32` features: 5 time-domain + 8 FFT energy bands + `dom_freq_hz`
+per axis). Full setup and commands in [ml/README.md](ml/README.md).
+
+| Model (held-out `day2`) | With `dom_freq` (42) | Without `dom_freq` (39) |
+|---|---|---|
+| Model A: Decision Tree (`max_depth=3`) | 65.7778% | 65.7778% |
+| Model B: Keras Dense (`input -> 16 -> 8 -> 3`, float32) | 65.1111% | 64.8889% |
+| Model B: TFLite full-integer `int8` | 65.1111% (4032 B) | 65.1111% (3984 B) |
+
+- **Ablation conclusion:** removing `dom_freq_hz` did not reduce held-out `int8` NN
+  accuracy (`65.1111%` vs `65.1111%`), so `without_dom_freq` (39 features, 3984 B `.tflite`)
+  is exported to `ml/out/model_data.h` and `ml/out/norm_params.h` to avoid relying on
+  rotation speed.
+- **Cross-session diagnosis:** both models achieved `97.6%–98.7%` 5-fold CV on `day1`, and
+  on `day2` achieved `100%` recall on `normal` and `94.7%–97.3%` recall on `loose`, but
+  `0%` recall on `imbalance` (`142–150` of `150` predicted as `normal`). Inspecting feature
+  means explains why: on `day1`, `imbalance` showed strongly on `az_band_1` (7862.9 vs
+  1280.0 normal), whereas after re-taping the motor and sensor for `day2`, `az_band_1`
+  for `imbalance` dropped to 649.3 while `ay_band_1` rose to 5424.2 and `az_band_2` to
+  2727.4. Models trained on a single mounting orientation relied on `az` and did not
+  generalise across a re-mount.
+
 ## Known limitations
 
 1. **~~Unsynchronised clocks~~: resolved (2026-12-04).** With a free-running 1 kHz
@@ -366,5 +394,6 @@ spinning. Both were caught by checking the data before accepting it and moved to
 
 - [x] Week 1: sensor driver with fault recovery, 1 kHz FreeRTOS sampling, mock mode, validated CSV logger
 - [ ] Week 2: dataset (3 classes x 100+ windows, 2+ sessions), features, model training
+  (pipeline done; held-out accuracy 65 %, generalisation work in progress)
 - [ ] Week 3: on-device features + inference, benchmarks, MQTT uplink
 - [ ] Week 4: dashboard, demo video, write-up

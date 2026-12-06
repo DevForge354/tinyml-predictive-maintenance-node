@@ -40,3 +40,14 @@ Put block diagrams, wiring photos, benchmark tables and design notes here.
   and a low-priority `console` task on core 0 (prio 2) accepts `label`, `status`,
   and `help` commands at runtime while discarding any partial window on label switch.
 - **MPU6050 DLPF at 184 Hz.** Anti-aliasing for 1 kHz sampling (Nyquist 500 Hz).
+- **Session-split evaluation and `dom_freq_hz` ablation (Phase 2B).** Training on
+  `day1` and testing on rebuilt `day2` exposes mount/speed sensitivity that random
+  window splits hide (`98.7%` CV on `day1` vs `65.1%` on `day2`). Removing `dom_freq_hz`
+  left `day2` `int8` NN accuracy unchanged (`65.1111%`), so the 39-feature set is
+  exported; re-taping between sessions shifted `imbalance` 1X energy from `az` to `ay`,
+  showing why multi-session training or axis-invariant magnitude features matter for
+  re-mounted sensors.
+- **Deterministic `float32` feature specification.** `ml/features.py` uses explicit
+  `float32` arithmetic, symmetric 256-point Hann windowing, unnormalised rFFT squared
+  magnitudes, and exact 62.5 Hz (`16 * df`) band edges so Phase 3 C code can match
+  Python against `ml/out/test_vectors.h` without hidden scaling.
