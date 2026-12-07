@@ -4,13 +4,14 @@ An ESP32 node that listens to a fan's vibration with an MPU6050 accelerometer an
 classifies its health on-device (**normal / imbalance / loose mount**) with a
 TinyML model. It publishes only fault events and a health score over MQTT.
 
-> **Status: Week 2 done, moving to Week 3 (on-device inference).** Sampling,
+> **Status: Week 3 in progress: on-device features done (Phase 3A), inference next.** Sampling,
 > windowing, sensor fault handling, runtime labelling, dataset tools, a 4-session dataset
 > (`day1`–`day4`, 1,800 windows), orientation-independent features, leave-one-session-out
 > (LOSO) evaluation and int8 TFLite + C header export are done. Mean held-out accuracy is
 > 76 % (17 features, 3,632 B int8 model), up from a 65 % single-session baseline, but it
 > varies from 60 % to 99 % between sessions and imbalance is still often missed (see
-> Phase 2B.2 below). Accuracy is a known open problem, not a solved one.
+> Phase 2B.2 below). Accuracy is a known open problem, not a solved one. The ESP32 now
+> computes all 59 features itself (about 0.95 ms per window), verified against Python on the device.
 
 ## Block diagram
 
@@ -51,8 +52,8 @@ short and away from the motor wires. Full rig description in
 ```
 main/                  app_main.c (console + startup), Kconfig.projbuild (all options)
 components/sensor/     sensor.h common API, mpu6050.c (real), mock_sensor.c (simulated)
-components/pipeline/   timer-driven sampler, gap-free windowing, DATA output, stats
-components/features/   (stub) RMS / FFT band features
+components/pipeline/   data-ready sampler, gap-free windowing, DATA output, dsp task, stats
+components/features/   C port of ml/features.py (esp-dsp FFT) + on-device self-test vs Python
 components/inference/  (stub) on-device classifier
 components/uplink/     (stub) Wi-Fi + MQTT
 tools/log_to_csv.py    serial -> validated, labeled CSV
@@ -203,6 +204,8 @@ I (10345) health: src=mpu6050 windows=19 discarded=0 gap_samples=0 | down=0 down
 | Runtime `status` / `label` commands | **hardware-tested** (label switch also switches mock mode) |
 | MPU6050 init, recovery after unplugging | **hardware-tested**, see below |
 | Classes distinguishable on the real motor | **hardware-tested** (short test, 55 windows per class), see below |
+| C features equal Python features (all 59, 10 real windows) | **hardware-tested** (self-test on the ESP32 at boot), see below |
+| Feature extraction time and effect on sampling | **hardware-tested**, see below |
 
 #### Hardware result: mock sensor, ESP32-D0WD-V3 @ 240 MHz (2026-12-03)
 
@@ -435,6 +438,27 @@ features computed from the summed spectrum `P[k] = |X_x[k]|^2 + |X_y[k]|^2 + |X_
   `int8` vs `float32` prediction agreement on the 1,800 windows is **99.8333%**
   (`1797/1800`, train accuracy `99.6667%` float32 / `99.6111%` int8).
 
+#### Hardware result: on-device feature extraction (Phase 3A, 2026-12-07)
+
+The ESP32 computes the same 59 features as `ml/features.py` in a `dsp` task (core 0,
+priority 4, below the window task). The window task hands over a full window by
+buffer index (double buffer), so it never copies or waits. Measured on the ESP32
+(real MPU, sensor data-ready clock, raw DATA streaming still on):
+
+| Measurement | Result |
+|---|---|
+| Boot self-test: 10 real windows x 59 features vs Python | **PASS 590/590**, worst feature at 1.9 % of the tolerance (tolerance: 1e-3 relative + 1e-5 absolute) |
+| `features_compute` time, 100 live windows | min 890 / avg 953 / max 1224 us (0.4 % of the 256 ms window period) |
+| Windows analysed / skipped | 137 / 0 in 36 s |
+| Sampling with the dsp task running | 999.3 Hz, jitter 9-11 us, dropped=0, overruns unchanged at the startup value |
+| Free stack (bytes) | dsp 2412, window 1756, sampler 2004 |
+
+The C code sums in float32 sequentially while numpy sums pairwise; a PC simulation of
+the C arithmetic predicted the same worst case (2.1 % of the tolerance) before flashing.
+The Hann window is computed in double and rounded to float32 to equal
+`np.hanning(256)` bit for bit. The raw DATA stream can now be switched off
+(`PROJECT_STREAM_RAW`); it stays on by default for recording.
+
 ## Known limitations
 
 1. **~~Unsynchronised clocks~~: resolved (2026-12-04).** With a free-running 1 kHz
@@ -472,5 +496,5 @@ features computed from the summed spectrum `P[k] = |X_x[k]|^2 + |X_y[k]|^2 + |X_
 - [x] Week 1: sensor driver with fault recovery, 1 kHz FreeRTOS sampling, mock mode, validated CSV logger
 - [x] Week 2: dataset (3 classes x 4 sessions, 1,800 windows), orientation-independent features, LOSO ablation, int8 TFLite export
   (mean held-out accuracy 76 %, 60–99 % per session; imbalance vs loose across sessions still open)
-- [ ] Week 3: on-device features + inference, benchmarks, MQTT uplink
+- [ ] Week 3: on-device features (done, verified against Python on the ESP32) + inference, benchmarks, MQTT uplink
 - [ ] Week 4: dashboard, demo video, write-up

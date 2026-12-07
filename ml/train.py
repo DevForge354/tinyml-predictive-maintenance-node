@@ -67,6 +67,15 @@ class EvalResult:
     confusion: list[list[int]]
 
 
+
+def c_float(v) -> str:
+    """Format a float32 as a C literal: 9 significant digits round-trip exactly,
+    and integers get '.0' ("0f" is not valid C, "0.0f" is)."""
+    s = f"{float(v):.9g}"
+    if not any(ch in s for ch in ".eE"):
+        s += ".0"
+    return s + "f"
+
 def compute_metrics(name: str, y_true: np.ndarray, y_pred: np.ndarray) -> EvalResult:
     acc = float(accuracy_score(y_true, y_pred))
     prec, rec, _, _ = precision_recall_fscore_support(
@@ -501,7 +510,7 @@ def write_norm_params_h(
     ]
     for offset in range(0, n, 6):
         chunk = mean[offset : offset + 6]
-        lines.append("    " + ", ".join(f"{float(v):.9g}f" for v in chunk) + ",")
+        lines.append("    " + ", ".join(c_float(v) for v in chunk) + ",")
     lines.extend(
         [
             "};",
@@ -511,7 +520,7 @@ def write_norm_params_h(
     )
     for offset in range(0, n, 6):
         chunk = std[offset : offset + 6]
-        lines.append("    " + ", ".join(f"{float(v):.9g}f" for v in chunk) + ",")
+        lines.append("    " + ", ".join(c_float(v) for v in chunk) + ",")
     lines.extend(["};", ""])
 
     with open(path, "w", encoding="utf-8", newline="\n") as f:

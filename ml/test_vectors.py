@@ -19,6 +19,15 @@ from dataset import LABELS, discover_sessions, load_csv_windows, session_csv_pat
 from features import NUM_AXES, NUM_FEATURES, WINDOW_SIZE, extract_features
 
 
+
+def c_float(v) -> str:
+    """Format a float32 as a C literal: 9 significant digits round-trip exactly,
+    and integers get '.0' ("0f" is not valid C, "0.0f" is)."""
+    s = f"{float(v):.9g}"
+    if not any(ch in s for ch in ".eE"):
+        s += ".0"
+    return s + "f"
+
 def select_10_real_indices(y: np.ndarray) -> list[int]:
     """Pick 10 real windows spread across all 3 classes (4 normal, 3 imbalance, 3 loose)."""
     counts_per_class = (4, 3, 3)
@@ -53,7 +62,7 @@ def format_float_array_1d(arr: np.ndarray, indent: str = "        ", per_line: i
     lines = []
     for i in range(0, len(arr), per_line):
         chunk = arr[i : i + per_line]
-        lines.append(indent + ", ".join(f"{float(v):.9g}f" for v in chunk) + ",")
+        lines.append(indent + ", ".join(c_float(v) for v in chunk) + ",")
     return lines
 
 
@@ -102,14 +111,14 @@ def write_test_vectors_h(
 
     lines.append("static const float g_test_expected_probs_int8[TEST_NUM_VECTORS][TEST_NUM_CLASSES] = {")
     for i in range(n_vec):
-        vals = ", ".join(f"{float(v):.9g}f" for v in int8_probs[i])
+        vals = ", ".join(c_float(v) for v in int8_probs[i])
         lines.append(f"    {{{vals}}},")
     lines.append("};")
     lines.append("")
 
     lines.append("static const float g_test_expected_probs_float[TEST_NUM_VECTORS][TEST_NUM_CLASSES] = {")
     for i in range(n_vec):
-        vals = ", ".join(f"{float(v):.9g}f" for v in float_probs[i])
+        vals = ", ".join(c_float(v) for v in float_probs[i])
         lines.append(f"    {{{vals}}},")
     lines.append("};")
     lines.append("")
@@ -131,7 +140,7 @@ def write_test_vectors_h(
         lines.append(f"    {{ /* vector {i} ({LABELS[int(true_labels[i])]}) */")
         for r in range(WINDOW_SIZE):
             ax, ay, az = windows[i, r]
-            lines.append(f"        {{{float(ax):.9g}f, {float(ay):.9g}f, {float(az):.9g}f}},")
+            lines.append(f"        {{{c_float(ax)}, {c_float(ay)}, {c_float(az)}}},")
         lines.append("    },")
     lines.append("};")
     lines.append("")

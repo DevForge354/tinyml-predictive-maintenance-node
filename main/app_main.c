@@ -14,6 +14,7 @@
 #include "driver/uart_vfs.h"
 #include "sensor.h"
 #include "pipeline.h"
+#include "features.h"
 
 static const char *TAG = "app";
 
@@ -149,6 +150,14 @@ void app_main(void)
         ESP_LOGW(TAG, "MOCK SENSOR: all output is simulated, not a hardware measurement");
     }
 
+#if CONFIG_PROJECT_FEATURES_SELFTEST
+    // Prove on this chip that the C features equal the Python training features.
+    // A failure is logged loudly but does not stop the node.
+    if (!features_selftest()) {
+        ESP_LOGE(TAG, "Feature self-test FAILED: on-device features differ from ml/features.py");
+    }
+#endif
+
     // Don't reboot-loop and don't require RESET: keep retrying (sensor_init is
     // safe to call again) and print the reason, so fixing the wiring is enough.
     esp_err_t err;
@@ -176,5 +185,5 @@ void app_main(void)
     }
 #endif
 
-    // TODO (Week 2-3): start the features, inference and uplink tasks here.
+    // TODO (Week 3): start the inference and uplink tasks here (features run in the pipeline's dsp task).
 }

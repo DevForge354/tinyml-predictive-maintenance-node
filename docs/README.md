@@ -60,3 +60,15 @@ Put block diagrams, wiring photos, benchmark tables and design notes here.
   accuracy (`3,632 B` `.tflite`), ahead of `per_axis` (39 features, `75.2222%`, inflated
   by a lucky int8 clipping effect on `day4`) and `both` (56 features, `67.8333%`). A
   likely but unproven reason: per-axis energies depend on each session's mounting.
+- **Feature parity proved on the device, not assumed (Phase 3A).** The C port of
+  `ml/features.py` runs the 10 real reference windows from `ml/out/test_vectors.h` at
+  every boot and compares all 59 features with Python (PASS 590/590, worst at 1.9 % of
+  the tolerance). Before flashing, a PC simulation of the C float32 arithmetic predicted
+  the same margin, so the tolerance was chosen from measured rounding behaviour, not
+  guessed. Building it also caught a generator bug: `ml/test_vectors.py` wrote `0f`, which
+  is not valid C.
+- **DSP hand-off by buffer index.** The window task fills one of two static window
+  buffers and passes the full one to the `dsp` task as an index (queue of 1-byte
+  indices); the `dsp` task copies it out and returns the buffer at once. Collection
+  never waits on the FFT; if DSP ever falls behind, a window is skipped and counted
+  (`feat_skip`) instead of stalling sampling. Measured: 0 skipped, ~0.95 ms per window.
