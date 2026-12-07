@@ -14,7 +14,7 @@
  * Decoupling acquisition from logging
  *  - The sampler runs on core 1 at high priority and never blocks on anything
  *    except the timer and the I2C transfer (queue send uses timeout 0).
- *  - The window task (core 0, low priority) does the slow work: formatting,
+ *  - The window task (core 1, low priority) does the slow work: formatting,
  *    CRC and UART output. If it falls behind, samples are dropped at the queue
  *    and counted. The sampler itself never stalls.
  *
@@ -25,7 +25,7 @@
  *  - The window task fills one of two static window buffers. When a window is
  *    complete it passes the buffer's index to the dsp task (queue of indices)
  *    and continues in the other buffer: no copy, no waiting on DSP.
- *  - The dsp task (core 0, below the window task's priority) copies the window
+ *  - The dsp task (core 1, below the window task's priority) copies the window
  *    out, returns the buffer at once, then runs features_compute().
  *  - If the dsp task still holds the other buffer when the next window is done,
  *    that window is not analysed (counted as feat_skip); collection never waits.
@@ -46,6 +46,9 @@
 #include "sensor.h"
 #include "features.h"
 #include "inference.h"
+#include "uplink.h"
+#include "esp_task_wdt.h"
+#include "driver/uart.h"
 
 /* Tick source. With the real sensor and CONFIG_PROJECT_SAMPLING_DRDY, the
  * sensor's data-ready pulse (INT pin) wakes the sampler, so every read gets a
@@ -71,13 +74,18 @@ static const char *TAG = "pipeline";
 
 #define SAMPLER_PRIO     (configMAX_PRIORITIES - 3)
 #define WINDOW_PRIO      5
-#define SAMPLER_CORE     1   // core 0 stays free for Wi-Fi/MQTT later
-#define WINDOW_CORE      0
+/* Core split: core 1 = acquisition + ML (sampler, window, dsp); core 0 = Wi-Fi,
+ * lwIP, MQTT, uplink, console. Measured: with the window task on core 0, each Wi-Fi
+ * connection attempt (WPA2 key derivation, ~0.6 s of CPU in the priority-23 Wi-Fi
+ * task) starved it and ~595 samples were dropped at the queue. The sampler needs
+ * very little CPU, so core 1 has room for both. */
+#define SAMPLER_CORE     1
+#define WINDOW_CORE      1
 #define SAMPLER_STACK    4096
 #define WINDOW_STACK     4096
 
 #define DSP_PRIO         4   // below the window task (5): DSP never delays window collection
-#define DSP_CORE         0
+#define DSP_CORE         1
 #define DSP_STACK        4096   // snprintf of floats + TFLM Invoke
 #define FEAT_BLOCK       100 // feat_us min/avg/max are reported over blocks of this many windows
 
@@ -230,6 +238,8 @@ void pipeline_set_console_task(TaskHandle_t task)
     portEXIT_CRITICAL(&s_st_lock);
 }
 
+static void blk_get(const blk_stat_t *b, uint32_t *mn, uint32_t *avg, uint32_t *mx, uint32_t *n);
+
 void pipeline_get_status(pipeline_status_t *out)
 {
     if (out == NULL) {
@@ -244,6 +254,11 @@ void pipeline_get_status(pipeline_status_t *out)
     out->overruns = s_st.overruns;
     out->read_errors = s_st.read_errors;
     out->sensor_down = s_st.sensor_down;
+    out->slots = s_st.slots;
+    out->idle = s_feat.idle;
+    uint32_t mn, mx, n;
+    blk_get(&s_feat.feat, &mn, &out->feat_avg_us, &mx, &n);
+    blk_get(&s_feat.infer, &mn, &out->infer_avg_us, &mx, &n);
     portEXIT_CRITICAL(&s_st_lock);
 }
 
@@ -490,6 +505,23 @@ static sample_t s_windows[2][WINDOW_SIZE];
 static uint8_t s_cur_buf = 0;
 static sample_t *s_window = s_windows[0];
 
+/* Write one complete line to the console UART.
+ * stdout through the VFS calls uart_write_bytes() once PER CHARACTER (~15,000 lock
+ * operations for a 5 KB DATA line). Measured after moving this task to core 1: that
+ * made the 1 kHz sampler late ~3 times per second. One uart_write_bytes() call per
+ * line instead; holding the stdout lock keeps log lines from being mixed into it.
+ * Falls back to stdout if the UART driver is not installed. */
+static void console_write(const char *buf, int len)
+{
+    flockfile(stdout);
+    fflush(stdout);
+    if (uart_write_bytes(CONFIG_ESP_CONSOLE_UART_NUM, buf, len) < 0) {
+        fwrite(buf, 1, len, stdout);
+        fflush(stdout);
+    }
+    funlockfile(stdout);
+}
+
 __attribute__((unused))   // unused when CONFIG_PROJECT_STREAM_RAW is off
 static void print_window(uint32_t window_id, const char *label)
 {
@@ -515,10 +547,7 @@ static void print_window(uint32_t window_id, const char *label)
     uint32_t crc = crc32_update(0, s_line, len);
     len += snprintf(s_line + len, sizeof(s_line) - len, ",*%08" PRIX32 "\n", crc);
 
-    // One fwrite holds the stdout lock for the whole line, so log lines from
-    // other tasks cannot be interleaved into the middle of a DATA line.
-    fwrite(s_line, 1, len, stdout);
-    fflush(stdout);
+    console_write(s_line, len);
 }
 
 typedef struct {
@@ -675,8 +704,7 @@ static char s_result_line[160];
 static void emit_line(int len)
 {
     if (len > 0 && len < (int)sizeof(s_result_line)) {
-        fwrite(s_result_line, 1, len, stdout);   // one write: never split by other output
-        fflush(stdout);
+        console_write(s_result_line, len);
     }
 }
 
@@ -685,10 +713,14 @@ static void dsp_task(void *arg)
     health_init(&s_health);
     const model_kind_t primary = inference_primary_model();
     const model_kind_t other = primary == MODEL_NN ? MODEL_TREE : MODEL_NN;
+    int idle_run = 0;   // consecutive idle windows (state "idle" after HEALTH_DEBOUNCE)
+    esp_task_wdt_add(NULL);
 
     for (;;) {
+        esp_task_wdt_reset();
         dsp_msg_t msg;
-        if (xQueueReceive(s_dsp_ready_q, &msg, portMAX_DELAY) != pdTRUE) {
+        // 1 s timeout (not forever) so the watchdog is fed while no windows arrive.
+        if (xQueueReceive(s_dsp_ready_q, &msg, pdMS_TO_TICKS(1000)) != pdTRUE) {
             continue;
         }
         // Copy out (~768 floats) and hand the buffer back at once, so the window
@@ -720,8 +752,16 @@ static void dsp_task(void *arg)
             s_feat.idle++;
             blk_add(&s_feat.feat, feat_us);
             portEXIT_CRITICAL(&s_st_lock);
+            idle_run++;
+            const uplink_report_t ur = {
+                .window_id = msg.window_id,
+                .state = idle_run >= HEALTH_DEBOUNCE ? "idle" : inference_class_name(s_health.reported),
+                .health = s_health.score,
+            };
+            uplink_report(&ur);
             continue;
         }
+        idle_run = 0;
 
         inference_result_t r;
         if (inference_run_model(primary, &s_features, &r) != ESP_OK) {
@@ -751,6 +791,17 @@ static void dsp_task(void *arg)
                                ev == HEALTH_EVENT_FAULT ? "fault" : "cleared",
                                inference_class_name(s_health.reported), (double)s_health.score));
         }
+
+        uplink_report_t ur = {
+            .window_id = msg.window_id,
+            .state = inference_class_name(s_health.reported),
+            .health = s_health.score,
+            .event = ev == HEALTH_EVENT_FAULT ? UPLINK_EVENT_FAULT
+                   : ev == HEALTH_EVENT_CLEARED ? UPLINK_EVENT_CLEARED : UPLINK_EVENT_NONE,
+            .event_class = inference_class_name(s_health.reported),
+            .confidence = r.scores[s_health.reported],
+        };
+        uplink_report(&ur);
 
         portENTER_CRITICAL(&s_st_lock);
         s_feat.done++;
@@ -798,8 +849,10 @@ static void window_task(void *arg)
 
     snapshot_t prev = { .t_us = esp_timer_get_time() };
     const int64_t report_period_us = (int64_t)CONFIG_PROJECT_STATS_PERIOD_S * 1000000;
+    esp_task_wdt_add(NULL);   // the loop wakes at least every 50 ms
 
     for (;;) {
+        esp_task_wdt_reset();
         sample_t s;
         bool got = (xQueueReceive(s_queue, &s, pdMS_TO_TICKS(50)) == pdTRUE);
 

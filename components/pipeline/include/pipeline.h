@@ -39,6 +39,10 @@ typedef struct {
     uint32_t overruns;
     uint32_t read_errors;
     uint32_t sensor_down;
+    uint32_t slots;          // sample slots since boot (for the measured rate)
+    uint32_t idle;           // windows with the motor not running
+    uint32_t feat_avg_us;    // last block of 100 windows (or so far)
+    uint32_t infer_avg_us;
 } pipeline_status_t;
 
 /** Create the queue and tasks and start the sample timer. sensor_init() must succeed first. */

@@ -83,3 +83,11 @@ Put block diagrams, wiring photos, benchmark tables and design notes here.
 - **Both models on every window.** The NN and the decision tree both run on every window
   (tree: ~9 us), so a live test scores them on exactly the same data instead of two
   separate runs with a motor whose speed drifts.
+- **Core split by measurement, not by plan (Phase 3C).** The original plan kept core 0
+  "free for Wi-Fi" with the window task on it. Measured: each Wi-Fi connection attempt
+  (WPA2 key derivation in the priority-23 Wi-Fi task) starved the window task for
+  ~0.6 s and ~595 samples were dropped. Moving the window and dsp tasks to core 1 fixed
+  that, but exposed a second cost: newlib's stdout writes one character at a time
+  through the UART driver, which on the sampler's core made it miss ~3 samples/s. One
+  `uart_write_bytes()` per line removed both. Final split: core 1 = acquisition + ML,
+  core 0 = connectivity.

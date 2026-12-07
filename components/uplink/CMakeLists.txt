@@ -1,2 +1,4 @@
-# Header-only stub for now. Add SRCS and REQUIRES mqtt esp_wifi in Week 3.
-idf_component_register(INCLUDE_DIRS "include")
+# Wi-Fi + MQTT uplink, ESP-IDF built-in components only.
+idf_component_register(SRCS "uplink.c"
+                       INCLUDE_DIRS "include"
+                       PRIV_REQUIRES esp_wifi esp_netif esp_event nvs_flash mqtt esp_timer)

@@ -5,7 +5,7 @@ classifies its health on-device (**normal / imbalance / loose mount**) with a
 TinyML model. It publishes only fault events and a health score over MQTT.
 
 > **Status: Week 3: on-device features and inference done and tested live (Phases
-> 3A/3B); MQTT uplink next.** The ESP32 samples at 1 kHz, computes 59 features and runs a
+> 3A/3B); Wi-Fi + MQTT uplink working (3C), router-off test pending.** The ESP32 samples at 1 kHz, computes 59 features and runs a
 > 3.6 KB int8 neural network (or the decision-tree baseline) on every window, verified
 > against Python on the device, and reports "idle" when the motor is off. Live on a new
 > motor and rebuild: 92 % (NN) / 89 % (tree) over 180 windows. Across the 4 recording
@@ -17,16 +17,20 @@ TinyML model. It publishes only fault events and a health score over MQTT.
 ```
  USB fan --vibration--> MPU6050 --I2C 400 kHz--> ESP32 (ESP-IDF 5.5, FreeRTOS)
 
- core 1                                     core 0
- ------                                     ------
+ core 1: acquisition + ML                          core 0: connectivity
+ ------------------------                          --------------------
  MPU INT (data-ready, ~1 kHz)
-   -> GPIO4 ISR --notify--> [sampler]       [window task] --> UART driver (16 KB TX ring)
-   (mock: 1 kHz esp_timer)
-                              | read accel        ^   format + CRC32       | 921600 baud
-                              | timestamp         |                        v
-                              +--- queue (512) ---+                 PC: tools/log_to_csv.py
-                                                                         -> labeled CSV
-         (Week 2) features: RMS, FFT bands   (Week 3) TFLite Micro -> MQTT events + health
+   -> GPIO4 ISR --notify--> [sampler, prio 22]      Wi-Fi driver, lwIP, MQTT client
+                               | read + timestamp         ^
+                               v                          | queue (no waiting)
+                          queue (512 samples)       [uplink, prio 3] --> MQTT broker
+                               v                          ^   status / event / metrics
+                          [window, prio 5] --DATA line--> UART --> PC (tools/*.py)
+                               | buffer index (double buffer)
+                               v
+                          [dsp, prio 4] features -> idle gate -> int8 NN / tree
+                               -> health + debounced events --> RESULT/EVENT lines (UART)
+                               -> one report per window -------> uplink queue (core 0)
 ```
 
 ## Hardware connections
@@ -54,7 +58,7 @@ components/sensor/     sensor.h common API, mpu6050.c (real), mock_sensor.c (sim
 components/pipeline/   data-ready sampler, gap-free windowing, DATA output, dsp task, stats
 components/features/   C port of ml/features.py (esp-dsp FFT) + on-device self-test vs Python
 components/inference/  int8 NN (TFLite Micro) + decision tree, idle gate, health score, events
-components/uplink/     (stub) Wi-Fi + MQTT
+components/uplink/     Wi-Fi + MQTT: status, events (offline ring buffer), metrics
 tools/log_to_csv.py    serial -> validated, labeled CSV
 tools/record_session.py interactive 3-class session recorder (switches labels over UART)
 tools/inspect_data.py  window counts + time-series & 0-500 Hz FFT plots (docs/figures/)
@@ -107,13 +111,14 @@ MPU6050 settings (fixed in `mpu6050.c`): +-4 g range (8192 LSB/g), DLPF 184 Hz
 | Clock (mock, or `SAMPLING_DRDY=n`) | 1 ms periodic `esp_timer` -> task notification | microsecond resolution, not tied to the RTOS tick |
 | No data-ready pulse for 20 ms | sensor offline; on recovery, wait for a real pulse before resuming | an unplugged INT wire is detected in 20 ms and named in the log |
 | Startup | probe, then on failure clear the I2C bus (9 SCL pulses) and retry; init retried every 3 s | a sensor left holding SDA low after an ESP32 reset no longer blocks boot |
-| Sampler | core 1, priority 22, never blocks on the queue | acquisition is isolated from logging and from Wi-Fi on core 0 |
+| Sampler | core 1, priority 22, never blocks on the queue | acquisition is isolated from Wi-Fi/MQTT on core 0 |
+| Window + dsp tasks | core 1, priorities 5 and 4 | measured: on core 0, each Wi-Fi connection attempt starved the window task and ~595 samples were dropped |
 | Missed ticks | notification count > 1 -> `overruns`, seq skips ahead | losses stay visible downstream |
 | Timestamps | `esp_timer_get_time()` just before each read | measured, not assumed |
 | Queue | 512 samples (2 windows, 12 KB) | absorbs a full UART stall |
 | Windows | 256 **contiguous** samples. A gap discards the partial window | the FFT needs a uniform time series |
-| Output | UART driver with 16 KB TX ring buffer | printing doesn't busy-wait the CPU |
-| Console | core 0, priority 2, 4 KB stack | reads UART commands (`label normal\|imbalance\|loose`, `status`, `help`) without preempting sampling or windowing; label switches discard partial windows |
+| Output | UART driver with 16 KB TX ring buffer, one `uart_write_bytes()` per line | printing doesn't busy-wait the CPU; stdout would make ~15,000 lock calls per DATA line (one per character) |
+| Console | core 0, priority 2, 4 KB stack | reads UART commands (`label normal\|imbalance\|loose`, `status`, `uplink`, `wifi on\|off`, `help`) without preempting sampling or windowing; label switches discard partial windows |
 | Sensor fault | 20 consecutive read errors -> offline; retry recovery every 1 s | survives a loose jumper without a reset |
 | Stuck sensor | 100 identical readings in a row -> treated as a read error | catches a frozen or brown-out chip |
 
@@ -449,8 +454,8 @@ lower number is the more honest one.
 
 #### Hardware result: on-device feature extraction (Phase 3A, 2026-12-07)
 
-The ESP32 computes the same 59 features as `ml/features.py` in a `dsp` task (core 0,
-priority 4, below the window task). The window task hands over a full window by
+The ESP32 computes the same 59 features as `ml/features.py` in a `dsp` task (priority 4,
+below the window task; moved from core 0 to core 1 in Phase 3C). The window task hands over a full window by
 buffer index (double buffer), so it never copies or waits. Measured on the ESP32
 (real MPU, sensor data-ready clock, raw DATA streaming still on):
 
@@ -524,6 +529,38 @@ windows (60 per class, ~15 s each, after a 10 s settle):
   during "normal". The firmware reported 37 of its 60 windows as `idle` with no false
   fault alarm, which is the behaviour the idle gate was added for.
 
+#### Hardware result: Wi-Fi + MQTT uplink (Phase 3C, 2026-12-08)
+
+ESP-IDF's `esp_wifi` and `mqtt` only. Topics `pdm/<mac>/status` (retained; on state
+change + 30 s heartbeat; last will `{"state":"offline"}`), `pdm/<mac>/event` (debounced
+fault / cleared, QoS 1, ring buffer of the last 16 while offline), `pdm/<mac>/metrics`
+(every 60 s). Wi-Fi reconnects with backoff 1 s -> 30 s. Task watchdog on the window,
+dsp and uplink tasks. Wi-Fi credentials live only in `sdkconfig` (git-ignored).
+Verified: status and metrics arrive in MQTT Explorer and in an independent subscriber
+(retained status, 30 s heartbeat, SNTP time).
+
+Two problems found by measuring, and fixed:
+
+| Problem (measured) | Cause | Fix | After |
+|---|---|---|---|
+| ~595 samples dropped per Wi-Fi connection attempt (1,188 in the first 10 s) | WPA2 key derivation: ~0.6 s of CPU in the priority-23 Wi-Fi task on core 0 starved the window task there | window + dsp tasks moved to core 1 (the sampler barely uses it) | 0 dropped |
+| Then: sampler overruns +3 per second | stdout writes one character at a time (~15,000 driver calls per DATA line), now on the sampler's core | one `uart_write_bytes()` per line under the stdout lock | queue peak 130 -> 16 samples; overruns: see below |
+
+Sampling with Wi-Fi on vs off (same boot, console command `wifi off`, real MPU):
+
+| Phase | Duration | New overruns | Dropped | Jitter |
+|---|---|---|---|---|
+| Wi-Fi on, MQTT connected | 45 s | 4 (one burst) | 0 | 7-12 us |
+| Wi-Fi radio off | 65 s | 8 (two bursts) | 0 | 7-17 us |
+
+Wi-Fi makes no measurable difference. The remaining overruns come in bursts of exactly
+4 missed samples about once a minute, with Wi-Fi on or off (over 12 min: 93 overruns,
+i.e. ~0.01 % of samples, each burst discarding one window); the cause is not yet found.
+Connecting to a phone hotspot: the first attempt fails (reason 202, auth fail), the
+retry succeeds; IP after 4-11 s, MQTT after 5-13 s.
+
+**Router-off test: not yet done** (reconnect time, events kept while offline).
+
 ## Known limitations
 
 1. **~~Unsynchronised clocks~~: resolved (2026-12-04).** With a free-running 1 kHz
@@ -561,5 +598,5 @@ windows (60 per class, ~15 s each, after a 10 s settle):
 - [x] Week 1: sensor driver with fault recovery, 1 kHz FreeRTOS sampling, mock mode, validated CSV logger
 - [x] Week 2: dataset (3 classes x 4 sessions, 1,800 windows), orientation-independent features, LOSO ablation, int8 TFLite export
   (mean held-out accuracy 75 %, 60–99 % per session; imbalance vs loose across sessions still open)
-- [ ] Week 3: on-device features + inference (done; live test 92 % NN / 89 % tree on a new rebuild), MQTT uplink
+- [ ] Week 3: on-device features + inference (done; live test 92 % NN / 89 % tree on a new rebuild), MQTT uplink (working; router-off test pending)
 - [ ] Week 4: dashboard, demo video, write-up

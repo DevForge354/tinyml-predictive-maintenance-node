@@ -102,6 +102,37 @@ menu "TinyML PdM Node"
             At boot, run the 10 reference windows from ml/out/test_vectors.h through
             both models and compare with the Python/sklearn predictions.
 
+    menu "Wi-Fi and MQTT uplink"
+        config PROJECT_UPLINK_ENABLE
+            bool "Enable the Wi-Fi + MQTT uplink"
+            default y
+            help
+                Publishes state, fault events and metrics over MQTT. Nothing starts
+                while the SSID below is empty.
+
+        config PROJECT_WIFI_SSID
+            string "Wi-Fi SSID (2.4 GHz)"
+            depends on PROJECT_UPLINK_ENABLE
+            default ""
+            help
+                Stored only in sdkconfig, which is git-ignored. Never put it in
+                sdkconfig.defaults.
+
+        config PROJECT_WIFI_PASSWORD
+            string "Wi-Fi password"
+            depends on PROJECT_UPLINK_ENABLE
+            default ""
+
+        config PROJECT_MQTT_BROKER_URI
+            string "MQTT broker URI"
+            depends on PROJECT_UPLINK_ENABLE
+            default "mqtt://broker.hivemq.com"
+            help
+                The default is a PUBLIC test broker: anyone can read what the node
+                publishes. Use your own broker (e.g. mqtt://192.168.1.10) for anything
+                beyond testing.
+    endmenu
+
     menu "MPU6050 I2C"
         depends on !PROJECT_USE_MOCK_SENSOR
 

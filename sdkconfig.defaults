@@ -18,3 +18,13 @@ CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
 
 # Optimize for performance (matters later for FFT + inference).
 CONFIG_COMPILER_OPTIMIZATION_PERF=y
+
+# Wi-Fi + MQTT + TFLite need more than the default 1 MB app partition (4 MB flash).
+CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=y
+
+# Keep all networking on core 0; core 1 belongs to the 1 kHz sampler.
+CONFIG_LWIP_TCPIP_TASK_AFFINITY_CPU0=y
+CONFIG_MQTT_TASK_CORE_SELECTION_ENABLED=y
+CONFIG_MQTT_USE_CORE_0=y
+# (Wi-Fi's own task is on core 0 by default: CONFIG_ESP_WIFI_TASK_PINNED_TO_CORE_0.)
+# NEVER put CONFIG_PROJECT_WIFI_SSID / PASSWORD here: this file is committed.

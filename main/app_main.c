@@ -16,6 +16,7 @@
 #include "pipeline.h"
 #include "features.h"
 #include "inference.h"
+#include "uplink.h"
 #include "esp_heap_caps.h"
 
 static const char *TAG = "app";
@@ -36,6 +37,22 @@ static const char *TAG = "app";
 
 static bool s_uart_driver_ok;
 static char s_cmd_buf[CONSOLE_CMD_MAX];
+
+/* Metrics for the uplink, from the pipeline counters. */
+static void fill_metrics(uplink_metrics_t *m)
+{
+    pipeline_status_t st;
+    pipeline_get_status(&st);
+    m->slots = st.slots;
+    m->windows = st.windows;
+    m->dropped = st.dropped;
+    m->overruns = st.overruns;
+    m->read_errors = st.read_errors;
+    m->sensor_down = st.sensor_down;
+    m->idle = st.idle;
+    m->feat_avg_us = st.feat_avg_us;
+    m->infer_avg_us = st.infer_avg_us;
+}
 
 static void console_init(void)
 {
@@ -68,7 +85,7 @@ static void handle_console_line(char *line)
     }
 
     if (strcmp(line, "help") == 0) {
-        ESP_LOGI("console", "Commands: label <normal|imbalance|loose> | status | help");
+        ESP_LOGI("console", "Commands: label <normal|imbalance|loose> | status | uplink | wifi <on|off> | help");
     } else if (strcmp(line, "status") == 0) {
         pipeline_status_t st;
         pipeline_get_status(&st);
@@ -80,6 +97,12 @@ static void handle_console_line(char *line)
                  CONFIG_PROJECT_SAMPLE_RATE_HZ, CONFIG_PROJECT_WINDOW_SIZE,
                  st.windows, st.discarded, st.gap_samples,
                  st.dropped, st.overruns, st.read_errors, st.sensor_down);
+    } else if (strcmp(line, "uplink") == 0) {
+        uplink_log_status();
+    } else if (strcmp(line, "wifi on") == 0 || strcmp(line, "wifi off") == 0) {
+        if (uplink_wifi_set(line[6] == 'n') != ESP_OK) {
+            ESP_LOGW("console", "uplink not running (no SSID configured?)");
+        }
     } else if (strncmp(line, "label", 5) == 0 &&
                (line[5] == '\0' || line[5] == ' ' || line[5] == '\t')) {
         const char *arg = line + 5;
@@ -192,8 +215,14 @@ void app_main(void)
     }
 #endif
 
+    // Wi-Fi + MQTT (core 0, low priority). Not fatal: the node classifies without it.
+    uplink_set_metrics_source(fill_metrics);
+    err = uplink_start();
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+        ESP_LOGE(TAG, "Uplink start failed: %s (continuing without it)", esp_err_to_name(err));
+    }
+
     ESP_LOGI(TAG, "Free heap after init: %u B (minimum so far %u B)",
              (unsigned)esp_get_free_heap_size(), (unsigned)esp_get_minimum_free_heap_size());
 
-    // TODO (Week 3): start the uplink task here (features + inference run in the pipeline's dsp task).
 }
