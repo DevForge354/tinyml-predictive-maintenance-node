@@ -56,7 +56,8 @@ Put block diagrams, wiring photos, benchmark tables and design notes here.
   `0.5x/1x/1.5x/2x/3x f0` (`f0` in `50–120 Hz`), broadband share, and max kurtosis/crest
   makes the 17-feature `ori_indep` representation independent of how the sensor is
   rotated (not of how firmly it is mounted). In 4-session Leave-One-Session-Out
-  evaluation (`day1`–`day4`), `ori_indep` (17 features) achieved `76.1111%` mean int8 NN
+  evaluation (`day1`–`day4`), `ori_indep` (17 features) achieved `76.1111%` (74.7 % after
+  the Phase 3B idle filter) mean int8 NN
   accuracy (`3,632 B` `.tflite`), ahead of `per_axis` (39 features, `75.2222%`, inflated
   by a lucky int8 clipping effect on `day4`) and `both` (56 features, `67.8333%`). A
   likely but unproven reason: per-axis energies depend on each session's mounting.
@@ -72,3 +73,13 @@ Put block diagrams, wiring photos, benchmark tables and design notes here.
   indices); the `dsp` task copies it out and returns the buffer at once. Collection
   never waits on the FFT; if DSP ever falls behind, a window is skipped and counted
   (`feat_skip`) instead of stalling sampling. Measured: 0 skipped, ~0.95 ms per window.
+- **A stopped machine is not a fault class (Phase 3B).** Testing the deployed model with
+  the motor off showed it reporting "loose". The training data contained 56 windows
+  recorded while the motor had stopped or stalled, labelled as faults (mostly "loose"),
+  so the model had learned "silence = loose". Fix in both places: training drops windows
+  below a measured vibration-power threshold (`ml/features.py: IDLE_TOTAL_POWER_LOG10`),
+  and the firmware reports them as `idle` (threshold exported to `norm_params.h`, so the
+  two cannot drift apart). Measured after the fix: 95/95 motor-off windows `idle`, no events.
+- **Both models on every window.** The NN and the decision tree both run on every window
+  (tree: ~9 us), so a live test scores them on exactly the same data instead of two
+  separate runs with a motor whose speed drifts.

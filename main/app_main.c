@@ -15,6 +15,8 @@
 #include "sensor.h"
 #include "pipeline.h"
 #include "features.h"
+#include "inference.h"
+#include "esp_heap_caps.h"
 
 static const char *TAG = "app";
 
@@ -157,6 +159,11 @@ void app_main(void)
         ESP_LOGE(TAG, "Feature self-test FAILED: on-device features differ from ml/features.py");
     }
 #endif
+#if CONFIG_PROJECT_INFERENCE_SELFTEST
+    if (!inference_selftest()) {
+        ESP_LOGE(TAG, "Inference self-test FAILED: on-device predictions differ from Python");
+    }
+#endif
 
     // Don't reboot-loop and don't require RESET: keep retrying (sensor_init is
     // safe to call again) and print the reason, so fixing the wiring is enough.
@@ -185,5 +192,8 @@ void app_main(void)
     }
 #endif
 
-    // TODO (Week 3): start the inference and uplink tasks here (features run in the pipeline's dsp task).
+    ESP_LOGI(TAG, "Free heap after init: %u B (minimum so far %u B)",
+             (unsigned)esp_get_free_heap_size(), (unsigned)esp_get_minimum_free_heap_size());
+
+    // TODO (Week 3): start the uplink task here (features + inference run in the pipeline's dsp task).
 }

@@ -16,7 +16,7 @@ import numpy as np
 import tensorflow as tf
 
 from dataset import LABELS, discover_sessions, load_csv_windows, session_csv_paths
-from features import NUM_AXES, NUM_FEATURES, WINDOW_SIZE, extract_features
+from features import NUM_AXES, NUM_FEATURES, WINDOW_SIZE, extract_features, extract_features_batch, running_mask
 
 
 
@@ -178,7 +178,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     for sess in sessions:
         all_paths.extend(session_csv_paths(args.data_dir, sess))
     ds_all = load_csv_windows(all_paths, allow_mock=False)
-    sel_indices = select_10_real_indices(ds_all.y)
+    # Pick reference windows only among motor-running windows (same idle filter as training).
+    running = np.flatnonzero(running_mask(extract_features_batch(ds_all.windows)))
+    sel_indices = [int(running[i]) for i in select_10_real_indices(ds_all.y[running])]
 
     windows = ds_all.windows[sel_indices]
     true_labels = ds_all.y[sel_indices]

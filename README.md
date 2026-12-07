@@ -4,14 +4,13 @@ An ESP32 node that listens to a fan's vibration with an MPU6050 accelerometer an
 classifies its health on-device (**normal / imbalance / loose mount**) with a
 TinyML model. It publishes only fault events and a health score over MQTT.
 
-> **Status: Week 3 in progress: on-device features done (Phase 3A), inference next.** Sampling,
-> windowing, sensor fault handling, runtime labelling, dataset tools, a 4-session dataset
-> (`day1`–`day4`, 1,800 windows), orientation-independent features, leave-one-session-out
-> (LOSO) evaluation and int8 TFLite + C header export are done. Mean held-out accuracy is
-> 76 % (17 features, 3,632 B int8 model), up from a 65 % single-session baseline, but it
-> varies from 60 % to 99 % between sessions and imbalance is still often missed (see
-> Phase 2B.2 below). Accuracy is a known open problem, not a solved one. The ESP32 now
-> computes all 59 features itself (about 0.95 ms per window), verified against Python on the device.
+> **Status: Week 3 in progress: on-device features and inference done (Phases 3A/3B),
+> live test on the fan and MQTT uplink next.** The ESP32 samples at 1 kHz, computes 59
+> features and runs a 3.6 KB int8 neural network (or the decision-tree baseline) on every
+> window, verified against Python on the device, and reports "idle" when the motor is off.
+> Mean held-out accuracy across 4 recording sessions is 75 % (leave-one-session-out),
+> varying from 60 % to 99 % per session; telling imbalance from loose across rebuilds is
+> still an open problem (see Phase 2B.2).
 
 ## Block diagram
 
@@ -54,7 +53,7 @@ main/                  app_main.c (console + startup), Kconfig.projbuild (all op
 components/sensor/     sensor.h common API, mpu6050.c (real), mock_sensor.c (simulated)
 components/pipeline/   data-ready sampler, gap-free windowing, DATA output, dsp task, stats
 components/features/   C port of ml/features.py (esp-dsp FFT) + on-device self-test vs Python
-components/inference/  (stub) on-device classifier
+components/inference/  int8 NN (TFLite Micro) + decision tree, idle gate, health score, events
 components/uplink/     (stub) Wi-Fi + MQTT
 tools/log_to_csv.py    serial -> validated, labeled CSV
 tools/record_session.py interactive 3-class session recorder (switches labels over UART)
@@ -206,6 +205,9 @@ I (10345) health: src=mpu6050 windows=19 discarded=0 gap_samples=0 | down=0 down
 | Classes distinguishable on the real motor | **hardware-tested** (short test, 55 windows per class), see below |
 | C features equal Python features (all 59, 10 real windows) | **hardware-tested** (self-test on the ESP32 at boot), see below |
 | Feature extraction time and effect on sampling | **hardware-tested**, see below |
+| NN and tree on the ESP32 equal Python/sklearn (10 real windows, raw int8 outputs too) | **hardware-tested** (self-test at boot), see below |
+| Motor off is reported as `idle`, no false fault events | **hardware-tested** (95/95 windows idle) |
+| Live classification of the 3 conditions on the fan | **not yet tested** (`tools/live_eval.py`) |
 
 #### Hardware result: mock sensor, ESP32-D0WD-V3 @ 240 MHz (2026-12-03)
 
@@ -401,42 +403,49 @@ features computed from the summed spectrum `P[k] = |X_x[k]|^2 + |X_y[k]|^2 + |X_
 (`total_power_log10`, 8 band shares, harmonic shares at `0.5x/1x/1.5x/2x/3x f0` where
 `f0` is the peak in `50–120 Hz`, `broadband_share`, `max_kurtosis`, `max_crest`).
 
+**Idle filter (added in Phase 3B):** testing on the ESP32 with the motor switched off
+showed the model reporting "loose". The cause was in the data: 56 of the 1,800 windows
+(3 %) were recorded while the motor had stopped or stalled (day1 loose 29, day2 loose 17,
+day1 normal 8, day3 imbalance 2), so the model had learned "silence = loose". Windows
+with `ori_total_power_log10 < 2.5` are now excluded from training (motor off measures
+-0.33..1.79; every running window 2.87 and up), and the firmware reports them as `idle`
+instead of classifying them. Results below are on the 1,744 remaining windows.
+
 | Feature set (features) | Model | `day1` | `day2` | `day3` | `day4` | Mean LOSO |
 |---|---|---:|---:|---:|---:|---:|
-| `per_axis` (39) | Decision Tree | 74.8889% | 62.8889% | 41.1111% | 94.6667% | 68.3889% |
-| `per_axis` (39) | NN (`float32`) | 62.8889% | 64.6667% | 76.4444% | 67.3333% | 67.8333% |
-| `per_axis` (39) | NN (`int8`) | 63.7778% | 64.6667% | 78.2222% | 94.2222% | 75.2222% |
-| `ori_indep` (17) | Decision Tree | 78.4444% | 68.4444% | 44.2222% | 98.6667% | 72.4444% |
-| `ori_indep` (17) | NN (`float32`) | 60.0000% | 64.6667% | 80.2222% | 98.8889% | 75.9444% |
-| `ori_indep` (17) | NN (`int8`) | 59.7778% | 64.6667% | 81.1111% | 98.8889% | **76.1111%** |
-| `both` (56) | Decision Tree | 74.0000% | 61.7778% | 34.6667% | 92.0000% | 65.6111% |
-| `both` (56) | NN (`float32`) | 71.3333% | 63.5556% | 74.0000% | 59.3333% | 67.0556% |
-| `both` (56) | NN (`int8`) | 70.6667% | 63.3333% | 76.6667% | 60.6667% | 67.8333% |
+| `per_axis` (39) | Decision Tree | 77.482% | 63.741% | 61.161% | 92.444% | 73.707% |
+| `per_axis` (39) | NN (`float32`) | 66.344% | 65.127% | 73.214% | 60.889% | 66.394% |
+| `per_axis` (39) | NN (`int8`) | 68.765% | 64.434% | 73.661% | 61.333% | 67.048% |
+| `ori_indep` (17) | Decision Tree | 78.450% | 67.206% | 37.946% | 94.000% | 69.401% |
+| `ori_indep` (17) | NN (`float32`) | 68.523% | 70.439% | 59.821% | 99.333% | 74.529% |
+| `ori_indep` (17) | NN (`int8`) | 69.249% | 70.439% | 59.821% | 99.333% | **74.711%** |
+| `both` (56) | Decision Tree | 67.554% | 81.062% | 61.161% | 92.444% | 75.555% |
+| `both` (56) | NN (`float32`) | 65.617% | 61.663% | 72.321% | 63.111% | 65.678% |
+| `both` (56) | NN (`int8`) | 65.860% | 61.663% | 72.768% | 76.000% | 69.073% |
 
-- **Ablation & export:** `ori_indep` (17 features) achieves the highest mean LOSO
-  `int8` NN accuracy (**76.1111%**, vs 75.2222% `per_axis` and 67.8333% `both`) with the
-  smallest feature count, and also the highest `float32` NN mean (75.9444%). Adding the
-  per-axis features (`both`) lowered accuracy by 8.3 pp; a likely reason (not proven) is
-  that per-axis energies depend on how the sensor was mounted in each training session.
-- **Caveat on `per_axis` int8:** its `day4` int8 result (94.2%) is far above float32
-  (67.3%) because only 70.9% of int8 and float predictions agree in that fold: `day4`
-  loose features lie outside the training range, are clipped at the int8 input limits,
-  and the clipped values happen to land on the right class. This is luck, not a real
-  quantisation gain; for all other folds agreement is 96.9–100%.
-- **Where it still fails (ori_indep int8 NN):**
-  - `day2` imbalance: 0 of 150 recognised (149 predicted loose).
-  - `day1` imbalance: 70 of 150 recognised (80 predicted loose).
-  - `day3` normal: 45 of 150 predicted imbalance. That day's propeller had a strong 1X
-    of its own (see the day3 dataset notes).
-  Separating imbalance from loose across sessions is the main open problem. With only 4
-  sessions, each LOSO number rests on one rebuild, so the per-session spread (60–99 %)
-  matters more than the mean.
-- **Final all-sessions export (`ori_indep`, 17 features, 1,800 windows):** trained with
-  session-grouped CV (`l2_reg=0.001, lr=0.001, epochs=80, batch_size=16`, 4-fold CV
-  `83.2222%`), exported to `ml/out/model_int8.tflite` (**3,632 B**),
-  `ml/out/model_data.h`, `ml/out/norm_params.h`, and `ml/out/test_vectors.h`;
-  `int8` vs `float32` prediction agreement on the 1,800 windows is **99.8333%**
-  (`1797/1800`, train accuracy `99.6667%` float32 / `99.6111%` int8).
+Before the idle filter the same evaluation gave 76.1 % for `ori_indep` int8: the
+silent windows labelled "loose" were easy to "get right" for the wrong reason, so the
+lower number is the more honest one.
+
+- **Ablation & export:** `ori_indep` (17 features) has the highest mean LOSO NN accuracy,
+  int8 (74.7 %) and float32 (74.5 %), with the fewest features, so it is exported.
+  The `both` tree scores 75.6 %, but trees vary a lot between folds (`ori_indep` tree:
+  37.9-94.0 %), and the NN is the model this project deploys.
+- **Caveat on int8 vs float:** in the `both` set, `day4` int8 (76.0 %) beats float32
+  (63.1 %) with only 86.2 % agreement: out-of-range features are clipped at the int8
+  input limits and happen to land on the right class. That is luck, not a quantisation gain.
+- **Where it still fails (`ori_indep` int8 NN):**
+  - `day2` imbalance: 22 of 150 recognised (127 predicted loose).
+  - `day3` normal: 0 of 150 (all predicted imbalance). That day's propeller had a strong
+    1X of its own (see the day3 dataset notes), which looks like imbalance.
+  - `day1` normal: 68 of 142 (72 predicted loose).
+  Separating imbalance from loose, and a "normal" with residual imbalance from a real
+  imbalance, across rebuilds is the main open problem. With only 4 sessions, each LOSO
+  number rests on one rebuild, so the per-session spread (60-99 %) matters more than the mean.
+- **Final all-sessions export (`ori_indep`, 17 features, 1,744 windows):** session-grouped
+  CV 81.3 % (`l2_reg=0.01, lr=0.001, epochs=100, batch_size=16`), `ml/out/model_int8.tflite`
+  **3,632 B**, int8 vs float32 agreement 99.94 % (1743/1744). Decision tree for the
+  firmware baseline: depth 3, 13 nodes (`ml/export_tree.py` -> `ml/out/tree_model.h`).
 
 #### Hardware result: on-device feature extraction (Phase 3A, 2026-12-07)
 
@@ -458,6 +467,38 @@ the C arithmetic predicted the same worst case (2.1 % of the tolerance) before f
 The Hann window is computed in double and rounded to float32 to equal
 `np.hanning(256)` bit for bit. The raw DATA stream can now be switched off
 (`PROJECT_STREAM_RAW`); it stays on by default for recording.
+
+#### Hardware result: on-device inference (Phase 3B, 2026-12-07)
+
+Each window: features -> idle gate -> primary model (Kconfig: int8 NN or decision tree)
+-> health score and debounced events; the other model also runs for comparison. One
+line per window:
+`RESULT,<window>,<class>,<p_normal>,<p_imbalance>,<p_loose>,<health>,<infer_us>,<label>,<model>,<other_model_class>`
+(`<label>` is the recording label, i.e. ground truth during a test). Health = 100 x
+P(normal), exponential moving average over ~8 windows. An `EVENT,...,fault,<class>`
+line needs the same fault class in 3 consecutive windows, and `cleared` needs 3
+normal windows, so one odd window never raises or clears an alarm.
+
+| Measurement (ESP32-D0WD-V3 @ 240 MHz) | int8 NN (TFLite Micro) | Decision tree (Model A) |
+|---|---|---|
+| Boot self-test vs Python, 10 real windows | raw int8 outputs 30/30 exact, class 10/10 | class 10/10 |
+| End to end from raw windows (C features -> model) | 10/10 | 10/10 |
+| Latency, self-test (nothing else running) | avg 404 us (312-1064) | avg 9 us (2-54) |
+| Latency, live with raw DATA streaming (100 windows) | avg 885 us (779-1107) | not measured separately |
+| Model in flash | 3,632 B | 13 nodes |
+| Tensor arena | 1,100 B used, 2,048 B reserved | none |
+| Held-out accuracy (LOSO mean, Python) | 74.7 % | 69.4 % |
+| Live accuracy on a new rebuild | not yet measured | not yet measured |
+
+Whole app (`idf.py size`): 368 KB binary (65 % of the app partition free); DRAM 43.5 KB
+static (24 %), free heap after init 221 KB. TFLite Micro adds 33 KB of code; ~30 KB is
+the self-test reference data (can be switched off in menuconfig).
+
+The live latency is wall-clock time in the `dsp` task (priority 4), which the window
+task (priority 5) pre-empts while it prints the 5 KB DATA line of the next window; with
+raw streaming off it should be close to the self-test figure (not yet measured).
+The live latency row was measured with the model before the idle filter, which has the
+same architecture and size. Motor off (95 windows): every window `idle`, no events.
 
 ## Known limitations
 
@@ -495,6 +536,6 @@ The Hann window is computed in double and rounded to float32 to equal
 
 - [x] Week 1: sensor driver with fault recovery, 1 kHz FreeRTOS sampling, mock mode, validated CSV logger
 - [x] Week 2: dataset (3 classes x 4 sessions, 1,800 windows), orientation-independent features, LOSO ablation, int8 TFLite export
-  (mean held-out accuracy 76 %, 60–99 % per session; imbalance vs loose across sessions still open)
-- [ ] Week 3: on-device features (done, verified against Python on the ESP32) + inference, benchmarks, MQTT uplink
+  (mean held-out accuracy 75 %, 60–99 % per session; imbalance vs loose across sessions still open)
+- [ ] Week 3: on-device features + inference (done, verified against Python on the ESP32), live test on the fan, MQTT uplink
 - [ ] Week 4: dashboard, demo video, write-up

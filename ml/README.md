@@ -55,6 +55,12 @@ ml\.venv\Scripts\python.exe -m pip install -r ml\requirements.txt
   (4 `normal`, 3 `imbalance`, 3 `loose`), their full 59-element `extract_features()`
   vectors (`g_test_features`), and expected float/int8 model outputs to
   `ml/out/test_vectors.h` for Phase 3 C parity verification.
+- `ml/export_tree.py`: trains the baseline decision tree (Model A) on the same features
+  and data as the exported NN and writes `ml/out/tree_model.h` (node arrays + expected
+  predictions for the test vectors) for the firmware. Run it after `test_vectors.py`.
+- **Idle filter:** windows with `ori_total_power_log10 < IDLE_TOTAL_POWER_LOG10` (2.5,
+  in `features.py`) were recorded with the motor stopped or stalling; all scripts drop
+  them, and `norm_params.h` exports the threshold so the firmware reports them as `idle`.
 
 ## How to run
 
@@ -70,6 +76,9 @@ ml\.venv\Scripts\python.exe ml\train.py
 
 # 3. Export 10 real test vectors to ml/out/test_vectors.h
 ml\.venv\Scripts\python.exe ml\test_vectors.py
+
+# 4. Export the decision tree baseline to ml/out/tree_model.h
+ml\.venv\Scripts\python.exe ml\export_tree.py
 ```
 
 Pass `--export per_axis`, `--export ori_indep`, or `--export both` to `ml/train.py` to

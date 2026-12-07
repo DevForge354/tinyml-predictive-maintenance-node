@@ -45,6 +45,7 @@
 #include "freertos/task.h"
 #include "sensor.h"
 #include "features.h"
+#include "inference.h"
 
 /* Tick source. With the real sensor and CONFIG_PROJECT_SAMPLING_DRDY, the
  * sensor's data-ready pulse (INT pin) wakes the sampler, so every read gets a
@@ -77,7 +78,7 @@ static const char *TAG = "pipeline";
 
 #define DSP_PRIO         4   // below the window task (5): DSP never delays window collection
 #define DSP_CORE         0
-#define DSP_STACK        3072
+#define DSP_STACK        4096   // snprintf of floats + TFLM Invoke
 #define FEAT_BLOCK       100 // feat_us min/avg/max are reported over blocks of this many windows
 
 #if CONFIG_PROJECT_STREAM_RAW
@@ -126,24 +127,38 @@ typedef struct {
     uint32_t period_n;       // per report period
 } sampler_stats_t;
 
-/* Feature-extraction timing and counters. Written by the dsp task (and
- * skipped by the window task), read by the reporter; guarded by s_st_lock. */
+/* min/avg/max of a duration over blocks of FEAT_BLOCK windows. */
+typedef struct {
+    uint32_t blk_min, blk_max, blk_n;   // current block
+    uint64_t blk_sum;
+    uint32_t last_min, last_avg, last_max, last_n;  // last complete block
+} blk_stat_t;
+
+/* DSP timing and counters. Written by the dsp task (and skipped by the window
+ * task), read by the reporter; guarded by s_st_lock. */
 typedef struct {
     uint32_t done;           // windows analysed
     uint32_t skipped;        // windows not analysed: dsp task still busy
-    uint32_t blk_min, blk_max, blk_n;   // current block of FEAT_BLOCK windows
-    uint64_t blk_sum;
-    uint32_t last_min, last_avg, last_max, last_n;  // last reported block
+    uint32_t idle;           // windows with the motor not running (not classified)
+    blk_stat_t feat;         // features_compute time
+    blk_stat_t infer;        // primary model time
 } feat_stats_t;
 
+/* Message from the window task to the dsp task. */
+typedef struct {
+    uint8_t buf;             // index into s_windows
+    uint8_t label_idx;       // recording label when the window completed
+    uint32_t window_id;
+} dsp_msg_t;
+
 static QueueHandle_t s_queue;
-static QueueHandle_t s_dsp_ready_q;   // window buffer indices ready for the dsp task
+static QueueHandle_t s_dsp_ready_q;   // dsp_msg_t: completed windows for the dsp task
 static QueueHandle_t s_dsp_free_q;    // window buffer indices the window task may fill
 static TaskHandle_t s_sampler_task;
 static TaskHandle_t s_window_task;
 static TaskHandle_t s_dsp_task;
 static TaskHandle_t s_console_task;
-static feat_stats_t s_feat = { .blk_min = UINT32_MAX };
+static feat_stats_t s_feat = { .feat.blk_min = UINT32_MAX, .infer.blk_min = UINT32_MAX };
 #if !USE_DRDY
 static esp_timer_handle_t s_timer;
 #endif
@@ -511,6 +526,36 @@ typedef struct {
     sampler_stats_t st;
 } snapshot_t;
 
+static void blk_add(blk_stat_t *b, uint32_t us)
+{
+    if (us < b->blk_min) b->blk_min = us;
+    if (us > b->blk_max) b->blk_max = us;
+    b->blk_sum += us;
+    if (++b->blk_n == FEAT_BLOCK) {
+        b->last_min = b->blk_min;
+        b->last_max = b->blk_max;
+        b->last_avg = (uint32_t)(b->blk_sum / FEAT_BLOCK);
+        b->last_n = FEAT_BLOCK;
+        b->blk_min = UINT32_MAX;
+        b->blk_max = 0;
+        b->blk_sum = 0;
+        b->blk_n = 0;
+    }
+}
+
+/* The last full block of FEAT_BLOCK windows; until the first block is complete,
+ * the windows seen so far (n shows which). */
+static void blk_get(const blk_stat_t *b, uint32_t *mn, uint32_t *avg, uint32_t *mx, uint32_t *n)
+{
+    *mn = b->last_min; *avg = b->last_avg; *mx = b->last_max; *n = b->last_n;
+    if (*n == 0 && b->blk_n > 0) {
+        *mn = b->blk_min;
+        *avg = (uint32_t)(b->blk_sum / b->blk_n);
+        *mx = b->blk_max;
+        *n = b->blk_n;
+    }
+}
+
 static void report(snapshot_t *prev, uint32_t windows, uint32_t win_discarded,
                    uint32_t gap_samples, uint32_t *q_peak)
 {
@@ -549,15 +594,9 @@ static void report(snapshot_t *prev, uint32_t windows, uint32_t win_discarded,
     unsigned console_hwm = console_task ? (unsigned)uxTaskGetStackHighWaterMark(console_task) : 0u;
     unsigned dsp_hwm = s_dsp_task ? (unsigned)uxTaskGetStackHighWaterMark(s_dsp_task) : 0u;
 
-    /* feat_us: min/avg/max of the last full block of FEAT_BLOCK windows; until the
-     * first block is complete, of the windows analysed so far (n shows which). */
-    uint32_t f_min = fs.last_min, f_avg = fs.last_avg, f_max = fs.last_max, f_n = fs.last_n;
-    if (f_n == 0 && fs.blk_n > 0) {
-        f_min = fs.blk_min;
-        f_avg = (uint32_t)(fs.blk_sum / fs.blk_n);
-        f_max = fs.blk_max;
-        f_n = fs.blk_n;
-    }
+    uint32_t f_min, f_avg, f_max, f_n, i_min, i_avg, i_max, i_n;
+    blk_get(&fs.feat, &f_min, &f_avg, &f_max, &f_n);
+    blk_get(&fs.infer, &i_min, &i_avg, &i_max, &i_n);
 
     ESP_LOGI("stats", "target=%dHz tick=%.1fHz read=%.1fHz period=%" PRIu32 "..%" PRIu32
              "us mean=%" PRIu32 "us jitter=%" PRIu32 "us | dropped=%" PRIu32 " overruns=%" PRIu32
@@ -568,12 +607,14 @@ static void report(snapshot_t *prev, uint32_t windows, uint32_t win_discarded,
              " | down=%" PRIu32 " down_slots=%" PRIu32 " recov=%" PRIu32
              " i2c_err=%" PRIu32 " dup=%" PRIu32 " sat=%" PRIu32 " stuck=%" PRIu32
              " | feat_us=%" PRIu32 "/%" PRIu32 "/%" PRIu32 " (min/avg/max, n=%" PRIu32 ")"
-             " feat_done=%" PRIu32 " feat_skip=%" PRIu32
+             " infer_us=%" PRIu32 "/%" PRIu32 "/%" PRIu32 " (%s)"
+             " feat_done=%" PRIu32 " idle=%" PRIu32 " feat_skip=%" PRIu32
              " | stack_free sampler=%u window=%u dsp=%u console=%u",
              sensor_backend_name(), windows, win_discarded, gap_samples,
              cur.st.sensor_down, cur.st.down_slots, d.recoveries,
              d.i2c_errors, d.duplicates, d.saturated, d.stuck_events,
-             f_min, f_avg, f_max, f_n, fs.done, fs.skipped,
+             f_min, f_avg, f_max, f_n, i_min, i_avg, i_max,
+             inference_model_name(inference_primary_model()), fs.done, fs.idle, fs.skipped,
              (unsigned)uxTaskGetStackHighWaterMark(s_sampler_task),
              (unsigned)uxTaskGetStackHighWaterMark(NULL),
              dsp_hwm, console_hwm);
@@ -620,48 +661,101 @@ static bool check_label_switch(int *active_idx, uint32_t *active_gen, int *idx,
 /* --------------------------------------------------------------- dsp task */
 
 static float s_dsp_win[WINDOW_SIZE][FEATURES_NUM_AXES];
-static feature_vector_t s_features;   // latest result; Phase 3B (inference) reads it here
+static feature_vector_t s_features;
+static health_tracker_t s_health;
+static char s_result_line[160];
+
+/* One line per window, after the DATA line of the same window_id (if raw is on):
+ *   RESULT,<window_id>,<class>,<p_normal>,<p_imbalance>,<p_loose>,<health>,<infer_us>,
+ *          <label>,<model>,<other_model_class or ->
+ * label is the recording label (ground truth while recording; ignore it otherwise).
+ * class is "idle" (probabilities 0, health unchanged) when the motor is not running.
+ * Debounced state changes are printed as EVENT,<window_id>,fault,<class>,<health>
+ * or EVENT,<window_id>,cleared,normal,<health>. */
+static void emit_line(int len)
+{
+    if (len > 0 && len < (int)sizeof(s_result_line)) {
+        fwrite(s_result_line, 1, len, stdout);   // one write: never split by other output
+        fflush(stdout);
+    }
+}
 
 static void dsp_task(void *arg)
 {
+    health_init(&s_health);
+    const model_kind_t primary = inference_primary_model();
+    const model_kind_t other = primary == MODEL_NN ? MODEL_TREE : MODEL_NN;
+
     for (;;) {
-        uint8_t buf;
-        if (xQueueReceive(s_dsp_ready_q, &buf, portMAX_DELAY) != pdTRUE) {
+        dsp_msg_t msg;
+        if (xQueueReceive(s_dsp_ready_q, &msg, portMAX_DELAY) != pdTRUE) {
             continue;
         }
         // Copy out (~768 floats) and hand the buffer back at once, so the window
         // task can reuse it while the FFTs run.
-        const sample_t *w = s_windows[buf];
+        const sample_t *w = s_windows[msg.buf];
         for (int i = 0; i < WINDOW_SIZE; i++) {
             s_dsp_win[i][0] = w[i].ax;
             s_dsp_win[i][1] = w[i].ay;
             s_dsp_win[i][2] = w[i].az;
         }
-        xQueueSend(s_dsp_free_q, &buf, 0);   // cannot be full: only 2 indices exist
+        xQueueSend(s_dsp_free_q, &msg.buf, 0);   // cannot be full: only 2 indices exist
 
         int64_t t0 = esp_timer_get_time();
         esp_err_t err = features_compute(s_dsp_win, WINDOW_SIZE, &s_features);
-        uint32_t dt = (uint32_t)(esp_timer_get_time() - t0);
+        uint32_t feat_us = (uint32_t)(esp_timer_get_time() - t0);
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "features_compute failed: %s", esp_err_to_name(err));
             continue;
         }
 
+        if (inference_is_idle(&s_features)) {
+            // Motor not running: not a fault class. Health and events stay as they were.
+            emit_line(snprintf(s_result_line, sizeof(s_result_line),
+                               "RESULT,%" PRIu32 ",idle,0.000,0.000,0.000,%.1f,0,%s,%s,idle\n",
+                               msg.window_id, (double)s_health.score,
+                               LABEL_NAMES[msg.label_idx], inference_model_name(primary)));
+            portENTER_CRITICAL(&s_st_lock);
+            s_feat.done++;
+            s_feat.idle++;
+            blk_add(&s_feat.feat, feat_us);
+            portEXIT_CRITICAL(&s_st_lock);
+            continue;
+        }
+
+        inference_result_t r;
+        if (inference_run_model(primary, &s_features, &r) != ESP_OK) {
+            ESP_LOGE(TAG, "inference failed");
+            continue;
+        }
+        const char *other_cls = "-";
+#if CONFIG_PROJECT_COMPARE_MODELS
+        inference_result_t r2;
+        if (inference_run_model(other, &s_features, &r2) == ESP_OK) {
+            other_cls = inference_class_name(r2.predicted);
+        }
+#else
+        (void)other;
+#endif
+        health_event_t ev = health_update(&s_health, &r);
+
+        emit_line(snprintf(s_result_line, sizeof(s_result_line),
+                           "RESULT,%" PRIu32 ",%s,%.3f,%.3f,%.3f,%.1f,%u,%s,%s,%s\n",
+                           msg.window_id, inference_class_name(r.predicted),
+                           (double)r.scores[0], (double)r.scores[1], (double)r.scores[2],
+                           (double)s_health.score, r.latency_us, LABEL_NAMES[msg.label_idx],
+                           inference_model_name(primary), other_cls));
+        if (ev != HEALTH_EVENT_NONE) {
+            emit_line(snprintf(s_result_line, sizeof(s_result_line),
+                               "EVENT,%" PRIu32 ",%s,%s,%.1f\n", msg.window_id,
+                               ev == HEALTH_EVENT_FAULT ? "fault" : "cleared",
+                               inference_class_name(s_health.reported), (double)s_health.score));
+        }
+
         portENTER_CRITICAL(&s_st_lock);
         s_feat.done++;
-        if (dt < s_feat.blk_min) s_feat.blk_min = dt;
-        if (dt > s_feat.blk_max) s_feat.blk_max = dt;
-        s_feat.blk_sum += dt;
-        if (++s_feat.blk_n == FEAT_BLOCK) {
-            s_feat.last_min = s_feat.blk_min;
-            s_feat.last_max = s_feat.blk_max;
-            s_feat.last_avg = (uint32_t)(s_feat.blk_sum / FEAT_BLOCK);
-            s_feat.last_n = FEAT_BLOCK;
-            s_feat.blk_min = UINT32_MAX;
-            s_feat.blk_max = 0;
-            s_feat.blk_sum = 0;
-            s_feat.blk_n = 0;
-        }
+        blk_add(&s_feat.feat, feat_us);
+        blk_add(&s_feat.infer, r.latency_us);
         portEXIT_CRITICAL(&s_st_lock);
     }
 }
@@ -669,15 +763,16 @@ static void dsp_task(void *arg)
 /* Window task: give the just-completed buffer to the dsp task and switch to the
  * other one. Never blocks: if the dsp task still holds the other buffer, this
  * window is not analysed and the current buffer is simply refilled. */
-static void hand_window_to_dsp(void)
+static void hand_window_to_dsp(uint32_t window_id, int label_idx)
 {
     if (s_dsp_task == NULL) {
         return;   // feature extraction unavailable (init failed)
     }
     uint8_t next;
     if (xQueueReceive(s_dsp_free_q, &next, 0) == pdTRUE) {
-        uint8_t done = s_cur_buf;
-        xQueueSend(s_dsp_ready_q, &done, 0);   // cannot be full: only 2 indices exist
+        const dsp_msg_t msg = { .buf = s_cur_buf, .label_idx = (uint8_t)label_idx,
+                                .window_id = window_id };
+        xQueueSend(s_dsp_ready_q, &msg, 0);   // cannot be full: only 2 buffers exist
         s_cur_buf = next;
         s_window = s_windows[next];
     } else {
@@ -741,8 +836,8 @@ static void window_task(void *arg)
 #if STREAM_RAW
                     print_window(window_id, LABEL_NAMES[active_label_idx]);
 #endif
+                    hand_window_to_dsp(window_id, active_label_idx);
                     window_id++;
-                    hand_window_to_dsp();
                     idx = 0;
                     portENTER_CRITICAL(&s_st_lock);
                     s_win_windows = window_id;
@@ -766,10 +861,14 @@ esp_err_t pipeline_start(void)
         return ESP_ERR_NO_MEM;
     }
 
-    // Feature extraction. Not fatal if it fails: sampling and raw streaming still work.
+    // Feature extraction + classification. Not fatal if it fails: sampling and raw
+    // streaming still work.
     esp_err_t ferr = features_init();
     if (ferr == ESP_OK) {
-        s_dsp_ready_q = xQueueCreate(2, sizeof(uint8_t));
+        ferr = inference_init();
+    }
+    if (ferr == ESP_OK) {
+        s_dsp_ready_q = xQueueCreate(2, sizeof(dsp_msg_t));
         s_dsp_free_q = xQueueCreate(2, sizeof(uint8_t));
         if (s_dsp_ready_q == NULL || s_dsp_free_q == NULL) {
             return ESP_ERR_NO_MEM;
@@ -781,7 +880,7 @@ esp_err_t pipeline_start(void)
             return ESP_ERR_NO_MEM;
         }
     } else {
-        ESP_LOGE(TAG, "features_init failed (%s): running without feature extraction",
+        ESP_LOGE(TAG, "features/inference init failed (%s): running without classification",
                  esp_err_to_name(ferr));
     }
     if (xTaskCreatePinnedToCore(sampler_task, "sampler", SAMPLER_STACK, NULL, SAMPLER_PRIO,
@@ -809,11 +908,11 @@ esp_err_t pipeline_start(void)
     // (DRDY mode: the sampler task installs the GPIO interrupt itself, on core 1.)
 
     ESP_LOGI(TAG, "Started: %d Hz, window=%d, queue=%d, label=%s, source=%s%s, clock=%s, "
-             "features=%s, raw DATA=%s",
+             "classifier=%s, raw DATA=%s",
              SAMPLE_RATE_HZ, WINDOW_SIZE, QUEUE_LEN, pipeline_label(), sensor_backend_name(),
              sensor_is_simulated() ? " (SIMULATED)" : "",
              USE_DRDY ? "sensor data-ready" : "esp_timer",
-             s_dsp_task ? "on" : "OFF",
+             s_dsp_task ? inference_model_name(inference_primary_model()) : "OFF",
              STREAM_RAW ? "on" : "off");
     return ESP_OK;
 }

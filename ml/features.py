@@ -100,6 +100,13 @@ ORI_HARMONIC_NAMES: tuple[str, ...] = (
 ORI_NUM_FEATURES = 1 + NUM_BANDS + len(ORI_HARMONIC_MULTS) + 1 + 2
 NUM_FEATURES = PER_AXIS_NUM_FEATURES + ORI_NUM_FEATURES  # 59
 
+# Motor-running gate on ori_total_power_log10 (feature 42). Measured on the rig:
+# motor off = -0.33..1.79; motor running, every class and session = 2.87 and up.
+# Windows below this are "idle": excluded from training (they were recorded while
+# the motor had stopped or stalled, so their fault label is wrong) and reported as
+# "idle" by the firmware instead of being classified (exported to norm_params.h).
+IDLE_TOTAL_POWER_LOG10 = 2.5
+
 # Symmetric Hann window precomputed in float32.
 _N_IDX = np.arange(WINDOW_SIZE, dtype=np.float64)
 HANN_WINDOW: np.ndarray = (
@@ -266,6 +273,11 @@ def extract_features(window: np.ndarray) -> np.ndarray:
     out[ori_base + 1 + NUM_BANDS + len(ORI_HARMONIC_MULTS) + 2] = max_crest
 
     return out
+
+
+def running_mask(features: np.ndarray) -> np.ndarray:
+    """True for windows (rows of 59 features) recorded with the motor running."""
+    return np.asarray(features)[:, PER_AXIS_NUM_FEATURES] >= np.float32(IDLE_TOTAL_POWER_LOG10)
 
 
 def extract_features_batch(windows: np.ndarray) -> np.ndarray:

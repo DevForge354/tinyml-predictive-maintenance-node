@@ -44,8 +44,10 @@ from features import (
     FEATURE_NAMES,
     NUM_FEATURES,
     ORI_INDEP_INDICES,
+    IDLE_TOTAL_POWER_LOG10,
     PER_AXIS_INDICES,
     extract_features_batch,
+    running_mask,
 )
 
 SEED = 42
@@ -500,6 +502,8 @@ def write_norm_params_h(
         f"#define MODEL_TOTAL_EXTRACTED_FEATURES {NUM_FEATURES}",
         f"#define MODEL_USES_DOM_FREQ {uses_dom_freq}",
         f"#define MODEL_USES_ORI_FEATURES {uses_ori}",
+        "/* Windows with ori_total_power_log10 below this are reported as idle, not classified. */",
+        f"#define MODEL_IDLE_POWER_LOG10 {c_float(IDLE_TOTAL_POWER_LOG10)}",
         "",
         f"/* Indices into the {NUM_FEATURES}-element extract_features() vector. */",
         "static const int g_model_feature_indices[MODEL_NUM_FEATURES] = {",
@@ -618,6 +622,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(f"Total dataset: {windows_all.shape[0]} windows across {len(sessions)} sessions.")
 
     X_all = extract_features_batch(windows_all)
+
+    # Drop windows recorded with the motor stopped or stalling (see features.py).
+    keep = running_mask(X_all)
+    for s_idx, sess in enumerate(sessions):
+        for c, lbl in enumerate(LABELS):
+            n_drop = int(np.sum(~keep & (session_idx == s_idx) & (y_all == c)))
+            if n_drop:
+                print(f"  idle filter: dropped {n_drop} {sess}/{lbl} windows (motor not running)")
+    X_all, y_all, session_idx = X_all[keep], y_all[keep], session_idx[keep]
+    windows_all = windows_all[keep]
+    print(f"After idle filter: {X_all.shape[0]} windows "
+          f"(dropped {int(np.sum(~keep))}, threshold log10 power < {IDLE_TOTAL_POWER_LOG10}).")
 
     ablation_results: dict[str, dict] = {}
     for tag, feat_indices in ABLATION_SETS:

@@ -78,6 +78,30 @@ menu "TinyML PdM Node"
             the C feature code and log PASS/FAIL against the Python values. Takes
             a few tens of ms; the reference data lives in flash.
 
+    choice PROJECT_MODEL
+        prompt "Classifier that drives RESULT lines, health score and events"
+        default PROJECT_MODEL_NN
+
+        config PROJECT_MODEL_NN
+            bool "int8 neural network (TensorFlow Lite Micro)"
+        config PROJECT_MODEL_TREE
+            bool "Decision tree (Model A baseline)"
+    endchoice
+
+    config PROJECT_COMPARE_MODELS
+        bool "Also run the other model on every window (comparison)"
+        default y
+        help
+            Runs the non-selected model too and appends its class to each RESULT
+            line, so both models are compared on exactly the same windows.
+
+    config PROJECT_INFERENCE_SELFTEST
+        bool "Check both classifiers against Python at boot"
+        default y
+        help
+            At boot, run the 10 reference windows from ml/out/test_vectors.h through
+            both models and compare with the Python/sklearn predictions.
+
     menu "MPU6050 I2C"
         depends on !PROJECT_USE_MOCK_SENSOR
 

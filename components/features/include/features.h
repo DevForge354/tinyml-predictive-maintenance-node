@@ -30,6 +30,7 @@ extern "C" {
 #define FEATURES_NUM_AXES     3
 #define FEATURES_NUM          59
 #define FEATURES_MAX          64
+#define FEATURES_IDX_TOTAL_POWER 42   // ori_total_power_log10
 
 typedef struct {
     float values[FEATURES_MAX];
