@@ -26,7 +26,7 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
-from record_session import settle_stream, switch_label  # noqa: E402
+from record_session import switch_label  # noqa: E402
 
 LABELS = ("normal", "imbalance", "loose")
 PREDS = LABELS + ("idle",)   # "idle": the firmware saw no running motor (counts as wrong here)
@@ -111,7 +111,14 @@ def main():
             input(f"\nSet up {lbl.upper()}, switch the fan on, press Enter (Ctrl+C aborts): ")
             if not switch_label(ser, lbl):
                 sys.exit(f"Firmware did not confirm 'label {lbl}'. Is the new firmware flashed?")
-            settle_stream(ser, args.settle)
+            # Settle, but keep EVENT lines: a real fault event fires ~3 windows (<1 s)
+            # after the switch, i.e. inside the settle time.
+            deadline = time.monotonic() + args.settle
+            while time.monotonic() < deadline:
+                raw = ser.readline()
+                line = raw.decode("ascii", errors="replace").strip() if raw else ""
+                if line.startswith("EVENT,"):
+                    events.setdefault(lbl, []).append(",".join(line.split(",")[2:4]))
             got = 0
             last = time.monotonic()
             while got < args.windows:

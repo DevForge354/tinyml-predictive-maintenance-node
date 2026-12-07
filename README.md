@@ -4,13 +4,13 @@ An ESP32 node that listens to a fan's vibration with an MPU6050 accelerometer an
 classifies its health on-device (**normal / imbalance / loose mount**) with a
 TinyML model. It publishes only fault events and a health score over MQTT.
 
-> **Status: Week 3 in progress: on-device features and inference done (Phases 3A/3B),
-> live test on the fan and MQTT uplink next.** The ESP32 samples at 1 kHz, computes 59
-> features and runs a 3.6 KB int8 neural network (or the decision-tree baseline) on every
-> window, verified against Python on the device, and reports "idle" when the motor is off.
-> Mean held-out accuracy across 4 recording sessions is 75 % (leave-one-session-out),
-> varying from 60 % to 99 % per session; telling imbalance from loose across rebuilds is
-> still an open problem (see Phase 2B.2).
+> **Status: Week 3: on-device features and inference done and tested live (Phases
+> 3A/3B); MQTT uplink next.** The ESP32 samples at 1 kHz, computes 59 features and runs a
+> 3.6 KB int8 neural network (or the decision-tree baseline) on every window, verified
+> against Python on the device, and reports "idle" when the motor is off. Live on a new
+> motor and rebuild: 92 % (NN) / 89 % (tree) over 180 windows. Across the 4 recording
+> sessions the held-out mean is 75 %, varying 60-99 % per session, so the live figure is
+> one good session, not a guarantee; imbalance vs loose across rebuilds is still open.
 
 ## Block diagram
 
@@ -207,7 +207,7 @@ I (10345) health: src=mpu6050 windows=19 discarded=0 gap_samples=0 | down=0 down
 | Feature extraction time and effect on sampling | **hardware-tested**, see below |
 | NN and tree on the ESP32 equal Python/sklearn (10 real windows, raw int8 outputs too) | **hardware-tested** (self-test at boot), see below |
 | Motor off is reported as `idle`, no false fault events | **hardware-tested** (95/95 windows idle) |
-| Live classification of the 3 conditions on the fan | **not yet tested** (`tools/live_eval.py`) |
+| Live classification of the 3 conditions on the fan | **hardware-tested**: NN 92.2 %, tree 89.4 % on a new motor and rebuild (one session, 60 windows per class), see below |
 
 #### Hardware result: mock sensor, ESP32-D0WD-V3 @ 240 MHz (2026-12-03)
 
@@ -488,7 +488,7 @@ normal windows, so one odd window never raises or clears an alarm.
 | Model in flash | 3,632 B | 13 nodes |
 | Tensor arena | 1,100 B used, 2,048 B reserved | none |
 | Held-out accuracy (LOSO mean, Python) | 74.7 % | 69.4 % |
-| Live accuracy on a new rebuild | not yet measured | not yet measured |
+| Live accuracy, new motor + new rebuild (`live2`, 180 windows) | **92.2 %** (166/180) | **89.4 %** (161/180) |
 
 Whole app (`idf.py size`): 368 KB binary (65 % of the app partition free); DRAM 43.5 KB
 static (24 %), free heap after init 221 KB. TFLite Micro adds 33 KB of code; ~30 KB is
@@ -499,6 +499,30 @@ task (priority 5) pre-empts while it prints the 5 KB DATA line of the next windo
 raw streaming off it should be close to the self-test figure (not yet measured).
 The live latency row was measured with the model before the idle filter, which has the
 same architecture and size. Motor off (95 windows): every window `idle`, no events.
+
+**Live test on the fan (`live2`, 2026-12-07).** Recorded with `tools/live_eval.py` after
+training, on a **replacement motor** (same model) and a fresh rebuild, so neither the
+motor nor the mounting was in the training data. Both models classified the same 180
+windows (60 per class, ~15 s each, after a 10 s settle):
+
+| True class | NN: normal / imbalance / loose / idle | NN recall | Tree: normal / imbalance / loose / idle | Tree recall |
+|---|---|---:|---|---:|
+| normal | **55** / 0 / 4 / 1 | 91.7 % | **56** / 0 / 3 / 1 | 93.3 % |
+| imbalance | 0 / **60** / 0 / 0 | 100.0 % | 0 / **58** / 2 / 0 | 96.7 % |
+| loose | 0 / 0 / **51** / 9 | 85.0 % | 3 / 1 / **47** / 9 | 78.3 % |
+| **accuracy** | | **92.2 %** | | **89.4 %** |
+
+- The 9 `idle` windows in loose are consecutive (~2.3 s): the motor stalled briefly
+  with the loose mount, and the idle gate correctly refused to classify them. They are
+  counted as wrong here; excluding them, the NN is 166/170 (97.6 %).
+- Mean health score: normal 92.2, imbalance 0.0, loose 0.5. (Fault EVENTs fired during
+  the 10 s settle time and were not recorded by the first version of `live_eval.py`;
+  fixed since.)
+- Read this as one held-out session, not as the expected accuracy: the 4-session LOSO
+  mean (74.7 %) varies 60-99 % between rebuilds, and this rebuild landed at the high end.
+- An earlier attempt (`live1`) was stopped: the previous motor slowed to a standstill
+  during "normal". The firmware reported 37 of its 60 windows as `idle` with no false
+  fault alarm, which is the behaviour the idle gate was added for.
 
 ## Known limitations
 
@@ -537,5 +561,5 @@ same architecture and size. Motor off (95 windows): every window `idle`, no even
 - [x] Week 1: sensor driver with fault recovery, 1 kHz FreeRTOS sampling, mock mode, validated CSV logger
 - [x] Week 2: dataset (3 classes x 4 sessions, 1,800 windows), orientation-independent features, LOSO ablation, int8 TFLite export
   (mean held-out accuracy 75 %, 60–99 % per session; imbalance vs loose across sessions still open)
-- [ ] Week 3: on-device features + inference (done, verified against Python on the ESP32), live test on the fan, MQTT uplink
+- [ ] Week 3: on-device features + inference (done; live test 92 % NN / 89 % tree on a new rebuild), MQTT uplink
 - [ ] Week 4: dashboard, demo video, write-up
