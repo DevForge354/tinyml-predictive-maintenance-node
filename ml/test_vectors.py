@@ -1,4 +1,4 @@
-"""Export 10 real held-out windows, their expected 42 features, and expected model outputs
+"""Export 10 real windows, their expected full feature vectors, and expected model outputs
 to ml/out/test_vectors.h for Phase 3 C-vs-Python parity verification.
 """
 
@@ -15,7 +15,7 @@ os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
 import numpy as np
 import tensorflow as tf
 
-from dataset import LABELS, load_csv_windows, session_csv_paths
+from dataset import LABELS, discover_sessions, load_csv_windows, session_csv_paths
 from features import NUM_AXES, NUM_FEATURES, WINDOW_SIZE, extract_features
 
 
@@ -61,7 +61,7 @@ def write_test_vectors_h(
     path: str,
     windows: np.ndarray,
     true_labels: np.ndarray,
-    features_42: np.ndarray,
+    features_all: np.ndarray,
     int8_raw_out: np.ndarray,
     int8_probs: np.ndarray,
     int8_preds: np.ndarray,
@@ -115,11 +115,11 @@ def write_test_vectors_h(
     lines.append("")
 
     lines.append(
-        "static const float g_test_features_42[TEST_NUM_VECTORS][TEST_NUM_EXTRACTED_FEATURES] = {"
+        "static const float g_test_features[TEST_NUM_VECTORS][TEST_NUM_EXTRACTED_FEATURES] = {"
     )
     for i in range(n_vec):
         lines.append(f"    {{ /* vector {i} ({LABELS[int(true_labels[i])]}) */")
-        lines.extend(format_float_array_1d(features_42[i], indent="        ", per_line=6))
+        lines.extend(format_float_array_1d(features_all[i], indent="        ", per_line=6))
         lines.append("    },")
     lines.append("};")
     lines.append("")
@@ -164,14 +164,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     mean = np.array(summary["mean"], dtype=np.float32)
     std = np.array(summary["std"], dtype=np.float32)
 
-    ds_test = load_csv_windows(session_csv_paths(args.data_dir, "day2"), allow_mock=False)
-    sel_indices = select_10_real_indices(ds_test.y)
+    sessions = discover_sessions(args.data_dir, source="mpu6050", labels=LABELS)
+    all_paths: list[str] = []
+    for sess in sessions:
+        all_paths.extend(session_csv_paths(args.data_dir, sess))
+    ds_all = load_csv_windows(all_paths, allow_mock=False)
+    sel_indices = select_10_real_indices(ds_all.y)
 
-    windows = ds_test.windows[sel_indices]
-    true_labels = ds_test.y[sel_indices]
+    windows = ds_all.windows[sel_indices]
+    true_labels = ds_all.y[sel_indices]
 
-    features_42 = np.stack([extract_features(w) for w in windows], axis=0).astype(np.float32)
-    x_sel = features_42[:, feat_indices]
+    features_all = np.stack([extract_features(w) for w in windows], axis=0).astype(np.float32)
+    x_sel = features_all[:, feat_indices]
     x_std = ((x_sel - mean) / std).astype(np.float32)
 
     keras_model = tf.keras.models.load_model(keras_path)
@@ -193,7 +197,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         out_h,
         windows=windows,
         true_labels=true_labels,
-        features_42=features_42,
+        features_all=features_all,
         int8_raw_out=int8_raw,
         int8_probs=int8_probs,
         int8_preds=int8_preds,
@@ -202,10 +206,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         model_num_features=len(feat_indices),
     )
 
-    print(f"Wrote {out_h} ({len(sel_indices)} real day2 windows):")
+    print(f"Wrote {out_h} ({len(sel_indices)} real windows across {sessions}):")
     for i, idx in enumerate(sel_indices):
         print(
-            f"  vec[{i}] win_id={ds_test.window_ids[idx]:3d} true={LABELS[int(true_labels[i])]:9s} "
+            f"  vec[{i}] file={os.path.basename(ds_all.files[idx])} win_id={ds_all.window_ids[idx]:3d} "
+            f"true={LABELS[int(true_labels[i])]:9s} "
             f"pred_int8={LABELS[int(int8_preds[i])]:9s} "
             f"probs_int8={[round(float(x), 4) for x in int8_probs[i]]}"
         )

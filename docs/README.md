@@ -51,3 +51,12 @@ Put block diagrams, wiring photos, benchmark tables and design notes here.
   `float32` arithmetic, symmetric 256-point Hann windowing, unnormalised rFFT squared
   magnitudes, and exact 62.5 Hz (`16 * df`) band edges so Phase 3 C code can match
   Python against `ml/out/test_vectors.h` without hidden scaling.
+- **Orientation-independent spectral features & LOSO ablation (Phase 2B.2).** Summing
+  `|X_c[k]|^2` across `x, y, z` before extracting band shares, harmonic shares at
+  `0.5x/1x/1.5x/2x/3x f0` (`f0` in `50–120 Hz`), broadband share, and max kurtosis/crest
+  makes the 17-feature `ori_indep` representation independent of how the sensor is
+  rotated (not of how firmly it is mounted). In 4-session Leave-One-Session-Out
+  evaluation (`day1`–`day4`), `ori_indep` (17 features) achieved `76.1111%` mean int8 NN
+  accuracy (`3,632 B` `.tflite`), ahead of `per_axis` (39 features, `75.2222%`, inflated
+  by a lucky int8 clipping effect on `day4`) and `both` (56 features, `67.8333%`). A
+  likely but unproven reason: per-axis energies depend on each session's mounting.

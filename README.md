@@ -4,12 +4,13 @@ An ESP32 node that listens to a fan's vibration with an MPU6050 accelerometer an
 classifies its health on-device (**normal / imbalance / loose mount**) with a
 TinyML model. It publishes only fault events and a health score over MQTT.
 
-> **Status: Week 2, model generalisation in progress.** Sampling, windowing, sensor
-> fault handling, runtime labelling, dataset tools, feature extraction, session-split
-> training and int8 TFLite + C header export are done. The first model reaches 98 % in
-> cross-validation on its training session but only 65 % on a held-out session
-> (imbalance not recognised), so more recording sessions and orientation-independent
-> features come next, before on-device inference (Week 3).
+> **Status: Week 2 done, moving to Week 3 (on-device inference).** Sampling,
+> windowing, sensor fault handling, runtime labelling, dataset tools, a 4-session dataset
+> (`day1`–`day4`, 1,800 windows), orientation-independent features, leave-one-session-out
+> (LOSO) evaluation and int8 TFLite + C header export are done. Mean held-out accuracy is
+> 76 % (17 features, 3,632 B int8 model), up from a 65 % single-session baseline, but it
+> varies from 60 % to 99 % between sessions and imbalance is still often missed (see
+> Phase 2B.2 below). Accuracy is a known open problem, not a solved one.
 
 ## Block diagram
 
@@ -361,22 +362,21 @@ Recording problems during day4: the motor stalled, restarted and stopped after 6
 imbalance windows. The partial file was moved to `data/raw/rejected/` and imbalance +
 loose were re-recorded with `--classes`.
 
-#### Phase 2B: feature extraction & held-out day2 evaluation (host-tested, 2026-12-06)
+#### Phase 2B: single-session baseline — feature extraction & held-out day2 evaluation (host-tested, 2026-12-06)
 
 Trained strictly on `day1` (450 windows; hyperparameters selected by 5-fold CV on `day1`
 only) and evaluated on the held-out rebuilt `day2` session (450 windows), using
 `ml/features.py` (42 `float32` features: 5 time-domain + 8 FFT energy bands + `dom_freq_hz`
 per axis). Full setup and commands in [ml/README.md](ml/README.md).
 
-| Model (held-out `day2`) | With `dom_freq` (42) | Without `dom_freq` (39) |
+| Model (held-out `day2`, single-session baseline) | With `dom_freq` (42) | Without `dom_freq` (39) |
 |---|---|---|
 | Model A: Decision Tree (`max_depth=3`) | 65.7778% | 65.7778% |
 | Model B: Keras Dense (`input -> 16 -> 8 -> 3`, float32) | 65.1111% | 64.8889% |
 | Model B: TFLite full-integer `int8` | 65.1111% (4032 B) | 65.1111% (3984 B) |
 
-- **Ablation conclusion:** removing `dom_freq_hz` did not reduce held-out `int8` NN
-  accuracy (`65.1111%` vs `65.1111%`), so `without_dom_freq` (39 features, 3984 B `.tflite`)
-  is exported to `ml/out/model_data.h` and `ml/out/norm_params.h` to avoid relying on
+- **Ablation conclusion (single-session baseline):** removing `dom_freq_hz` did not
+  reduce held-out `int8` NN accuracy (`65.1111%` vs `65.1111%`), avoiding reliance on
   rotation speed.
 - **Cross-session diagnosis:** both models achieved `97.6%–98.7%` 5-fold CV on `day1`, and
   on `day2` achieved `100%` recall on `normal` and `94.7%–97.3%` recall on `loose`, but
@@ -386,6 +386,54 @@ per axis). Full setup and commands in [ml/README.md](ml/README.md).
   for `imbalance` dropped to 649.3 while `ay_band_1` rose to 5424.2 and `az_band_2` to
   2727.4. Models trained on a single mounting orientation relied on `az` and did not
   generalise across a re-mount.
+
+#### Phase 2B.2: orientation-independent features & leave-one-session-out evaluation (host-tested, 2026-12-07)
+
+Evaluated across all four discovered sessions (`day1`–`day4`, 1,800 windows total) using
+**leave-one-session-out (LOSO)**: each fold trains on 3 sessions (hyperparameters chosen
+by session-grouped CV inside those 3 training sessions only; standardiser and int8
+calibration fit on training sessions only) and tests on the held-out 4th session.
+`ml/features.py` keeps the 42 per-axis features and adds 17 orientation-independent
+features computed from the summed spectrum `P[k] = |X_x[k]|^2 + |X_y[k]|^2 + |X_z[k]|^2`
+(`total_power_log10`, 8 band shares, harmonic shares at `0.5x/1x/1.5x/2x/3x f0` where
+`f0` is the peak in `50–120 Hz`, `broadband_share`, `max_kurtosis`, `max_crest`).
+
+| Feature set (features) | Model | `day1` | `day2` | `day3` | `day4` | Mean LOSO |
+|---|---|---:|---:|---:|---:|---:|
+| `per_axis` (39) | Decision Tree | 74.8889% | 62.8889% | 41.1111% | 94.6667% | 68.3889% |
+| `per_axis` (39) | NN (`float32`) | 62.8889% | 64.6667% | 76.4444% | 67.3333% | 67.8333% |
+| `per_axis` (39) | NN (`int8`) | 63.7778% | 64.6667% | 78.2222% | 94.2222% | 75.2222% |
+| `ori_indep` (17) | Decision Tree | 78.4444% | 68.4444% | 44.2222% | 98.6667% | 72.4444% |
+| `ori_indep` (17) | NN (`float32`) | 60.0000% | 64.6667% | 80.2222% | 98.8889% | 75.9444% |
+| `ori_indep` (17) | NN (`int8`) | 59.7778% | 64.6667% | 81.1111% | 98.8889% | **76.1111%** |
+| `both` (56) | Decision Tree | 74.0000% | 61.7778% | 34.6667% | 92.0000% | 65.6111% |
+| `both` (56) | NN (`float32`) | 71.3333% | 63.5556% | 74.0000% | 59.3333% | 67.0556% |
+| `both` (56) | NN (`int8`) | 70.6667% | 63.3333% | 76.6667% | 60.6667% | 67.8333% |
+
+- **Ablation & export:** `ori_indep` (17 features) achieves the highest mean LOSO
+  `int8` NN accuracy (**76.1111%**, vs 75.2222% `per_axis` and 67.8333% `both`) with the
+  smallest feature count, and also the highest `float32` NN mean (75.9444%). Adding the
+  per-axis features (`both`) lowered accuracy by 8.3 pp; a likely reason (not proven) is
+  that per-axis energies depend on how the sensor was mounted in each training session.
+- **Caveat on `per_axis` int8:** its `day4` int8 result (94.2%) is far above float32
+  (67.3%) because only 70.9% of int8 and float predictions agree in that fold: `day4`
+  loose features lie outside the training range, are clipped at the int8 input limits,
+  and the clipped values happen to land on the right class. This is luck, not a real
+  quantisation gain; for all other folds agreement is 96.9–100%.
+- **Where it still fails (ori_indep int8 NN):**
+  - `day2` imbalance: 0 of 150 recognised (149 predicted loose).
+  - `day1` imbalance: 70 of 150 recognised (80 predicted loose).
+  - `day3` normal: 45 of 150 predicted imbalance. That day's propeller had a strong 1X
+    of its own (see the day3 dataset notes).
+  Separating imbalance from loose across sessions is the main open problem. With only 4
+  sessions, each LOSO number rests on one rebuild, so the per-session spread (60–99 %)
+  matters more than the mean.
+- **Final all-sessions export (`ori_indep`, 17 features, 1,800 windows):** trained with
+  session-grouped CV (`l2_reg=0.001, lr=0.001, epochs=80, batch_size=16`, 4-fold CV
+  `83.2222%`), exported to `ml/out/model_int8.tflite` (**3,632 B**),
+  `ml/out/model_data.h`, `ml/out/norm_params.h`, and `ml/out/test_vectors.h`;
+  `int8` vs `float32` prediction agreement on the 1,800 windows is **99.8333%**
+  (`1797/1800`, train accuracy `99.6667%` float32 / `99.6111%` int8).
 
 ## Known limitations
 
@@ -422,7 +470,7 @@ per axis). Full setup and commands in [ml/README.md](ml/README.md).
 ## Roadmap
 
 - [x] Week 1: sensor driver with fault recovery, 1 kHz FreeRTOS sampling, mock mode, validated CSV logger
-- [ ] Week 2: dataset (3 classes x 100+ windows, 2+ sessions), features, model training
-  (pipeline done; held-out accuracy 65 %, generalisation work in progress)
+- [x] Week 2: dataset (3 classes x 4 sessions, 1,800 windows), orientation-independent features, LOSO ablation, int8 TFLite export
+  (mean held-out accuracy 76 %, 60–99 % per session; imbalance vs loose across sessions still open)
 - [ ] Week 3: on-device features + inference, benchmarks, MQTT uplink
 - [ ] Week 4: dashboard, demo video, write-up

@@ -13,6 +13,7 @@ import csv
 from dataclasses import dataclass
 import glob
 import os
+import re
 import sys
 from typing import Iterable, Sequence
 
@@ -180,6 +181,48 @@ def session_csv_paths(
     base = os.fspath(data_dir)
     paths = [os.path.join(base, f"{source}_{lbl}_{session}.csv") for lbl in labels]
     return paths
+
+
+def _natural_sort_key(text: str) -> list[tuple[int, int | str]]:
+    parts = re.split(r"(\d+)", text)
+    return [(0, int(p)) if p.isdigit() else (1, p) for p in parts if p]
+
+
+def discover_sessions(
+    data_dir: str | os.PathLike[str],
+    *,
+    source: str = "mpu6050",
+    labels: Sequence[str] = LABELS,
+) -> list[str]:
+    """Discover complete top-level `<source>_<label>_<session>.csv` sessions.
+
+    Scans only regular files directly inside `data_dir` (ignoring subdirectories
+    such as old_motor/ and rejected/) and returns session names that have all
+    requested labels, sorted naturally.
+    """
+    base = os.fspath(data_dir)
+    if not os.path.isdir(base):
+        raise FileNotFoundError(f"Data directory not found: {base}")
+
+    label_alt = "|".join(re.escape(lbl) for lbl in labels)
+    pattern = re.compile(rf"^{re.escape(source)}_({label_alt})_(.+)\.csv$")
+    found: dict[str, set[str]] = defaultdict(set)
+
+    with os.scandir(base) as entries:
+        for entry in entries:
+            if not entry.is_file():
+                continue
+            m = pattern.match(entry.name)
+            if m:
+                found[m.group(2)].add(m.group(1))
+
+    required = set(labels)
+    complete = [sess for sess, lbls in found.items() if required.issubset(lbls)]
+    if not complete:
+        raise ValueError(
+            f"No complete {source}_<label>_<session>.csv sessions found in {base}"
+        )
+    return sorted(complete, key=_natural_sort_key)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
