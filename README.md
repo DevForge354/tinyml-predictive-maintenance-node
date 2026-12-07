@@ -332,6 +332,35 @@ running (power cycle needed), and one partial run was recorded with the motor no
 spinning. Both were caught by checking the data before accepting it and moved to
 `data/raw/rejected/`; the session was finished with `record_session.py --classes`.
 
+#### Dataset: sessions day3 and day4 (2026-12-07)
+
+Both recorded on 2026-12-07, a different day from day1/day2, each after a full rebuild
+with a deliberate change: day3 had the weight nearer the tip on a different blade and the
+loose mount shimmed at the other end; day4 had the weight nearer the centre, the normal
+mount taped slightly looser, and looseness made by peeling a different tape strip.
+150 gap-free windows per class each, 0 clipped samples (except 12 of 115,200 in day3
+imbalance). The four sessions together: 1,800 windows.
+
+![day3 average spectra](docs/figures/day3_fft_overlay.png)
+![day4 average spectra](docs/figures/day4_fft_overlay.png)
+
+| Feature | normal d3 / d4 | imbalance d3 / d4 | loose d3 / d4 |
+|---|---|---|---|
+| Rotation speed | 98 / 98 Hz | 86 / 74 Hz | 70 / **47 Hz** |
+| 1X peak, y | **712** / 214 mg | 353 / 807 mg | 134 / 329 mg |
+| Kurtosis, y | 1.51 / 1.48 | 2.32 / 2.03 | 2.74 / 1.99 |
+| Energy > 150 Hz (all axes) | 1 % / 19 % | 52 % / 23 % | 46 % / 43 % |
+
+What this adds: in day3 the propeller apparently went back on slightly off-centre, so
+"normal" had a strong 1X of its own (higher on y than day3 imbalance), as real machines
+with residual imbalance do. In day4 the motor slowed during the session (imbalance
+74 -> 66 Hz, loose 55 -> 43 Hz). Speed and single-axis 1X therefore cannot separate the
+classes across sessions; broadband energy and total vibration level are more consistent.
+
+Recording problems during day4: the motor stalled, restarted and stopped after 60
+imbalance windows. The partial file was moved to `data/raw/rejected/` and imbalance +
+loose were re-recorded with `--classes`.
+
 #### Phase 2B: feature extraction & held-out day2 evaluation (host-tested, 2026-12-06)
 
 Trained strictly on `day1` (450 windows; hyperparameters selected by 5-fold CV on `day1`
