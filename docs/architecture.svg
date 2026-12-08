@@ -1,0 +1,171 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 560" width="1120" height="560" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#334155"/>
+    </marker>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#1d4ed8"/>
+    </marker>
+    <marker id="arrow-teal" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#0f766e"/>
+    </marker>
+  </defs>
+
+  <!-- Background -->
+  <rect width="1120" height="560" fill="#f8fafc" rx="10"/>
+
+  <!-- Title -->
+  <text x="560" y="32" text-anchor="middle" font-size="18" font-weight="700" fill="#0f172a">
+    TinyML Predictive Maintenance Node — Hardware &amp; Dual-Core Firmware Architecture
+  </text>
+  <text x="560" y="52" text-anchor="middle" font-size="12" fill="#475569">
+    ESP32 (ESP-IDF v5.5.6, FreeRTOS) • Core 1 isolated for deterministic 1 kHz acquisition + ML • Core 0 handles Wi-Fi, MQTT &amp; console
+  </text>
+
+  <!-- ================= LEFT: PHYSICAL HARDWARE ================= -->
+  <rect x="20" y="76" width="210" height="456" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="125" y="100" text-anchor="middle" font-size="13" font-weight="700" fill="#334155">RIG &amp; SENSOR</text>
+
+  <!-- USB Fan -->
+  <rect x="38" y="118" width="174" height="74" rx="8" fill="#fef3c7" stroke="#d97706" stroke-width="1.5"/>
+  <text x="125" y="142" text-anchor="middle" font-size="13" font-weight="700" fill="#92400e">DC Motor + Propeller</text>
+  <text x="125" y="160" text-anchor="middle" font-size="11" fill="#78350f">Separate 5 V USB supply</text>
+  <text x="125" y="176" text-anchor="middle" font-size="10.5" fill="#78350f">normal / imbalance / loose</text>
+
+  <!-- Vibration arrow -->
+  <line x1="125" y1="192" x2="125" y2="232" stroke="#d97706" stroke-width="2" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+  <text x="134" y="216" font-size="10.5" font-weight="600" fill="#92400e">vibration</text>
+
+  <!-- MPU6050 / MPU6500 -->
+  <rect x="38" y="236" width="174" height="126" rx="8" fill="#ede9fe" stroke="#6d28d9" stroke-width="1.5"/>
+  <text x="125" y="260" text-anchor="middle" font-size="13" font-weight="700" fill="#4c1d95">MPU6050 / MPU6500</text>
+  <text x="125" y="279" text-anchor="middle" font-size="11" fill="#5b21b6">Mounted on base (3–5 cm)</text>
+  <text x="125" y="297" text-anchor="middle" font-size="10.5" fill="#5b21b6">±4 g (8192 LSB/g), DLPF 184 Hz</text>
+  <text x="125" y="314" text-anchor="middle" font-size="10.5" fill="#5b21b6">1 kHz internal clock (~999.2 Hz)</text>
+  <text x="125" y="331" text-anchor="middle" font-size="10.5" fill="#5b21b6">I2C 400 kHz (SDA21, SCL22)</text>
+  <text x="125" y="348" text-anchor="middle" font-size="10.5" fill="#5b21b6">INT → GPIO4 (data-ready)</text>
+
+  <!-- Mock sensor fallback note -->
+  <rect x="38" y="390" width="174" height="72" rx="8" fill="#f1f5f9" stroke="#94a3b8" stroke-width="1.2" stroke-dasharray="5,3"/>
+  <text x="125" y="413" text-anchor="middle" font-size="11.5" font-weight="700" fill="#475569">Mock Mode (Optional)</text>
+  <text x="125" y="431" text-anchor="middle" font-size="10.5" fill="#64748b">1 kHz esp_timer +</text>
+  <text x="125" y="447" text-anchor="middle" font-size="10.5" fill="#64748b">physics-based 3-class sim</text>
+
+  <!-- ================= ESP32 BOUNDARY ================= -->
+  <rect x="252" y="70" width="644" height="470" rx="12" fill="#ffffff" stroke="#0f172a" stroke-width="2"/>
+  <text x="574" y="92" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f172a">ESP32-D0WD-V3 @ 240 MHz</text>
+
+  <!-- ================= CORE 1: ACQUISITION + ML ================= -->
+  <rect x="268" y="106" width="320" height="418" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="1.6"/>
+  <text x="428" y="128" text-anchor="middle" font-size="13" font-weight="700" fill="#1e40af">CORE 1: Acquisition + TinyML</text>
+
+  <!-- GPIO4 ISR -->
+  <rect x="286" y="142" width="284" height="46" rx="7" fill="#dbeafe" stroke="#1d4ed8" stroke-width="1.4"/>
+  <text x="428" y="162" text-anchor="middle" font-size="12" font-weight="700" fill="#1e3a8a">GPIO4 Data-Ready ISR</text>
+  <text x="428" y="178" text-anchor="middle" font-size="10.5" fill="#1e40af">Captures esp_timer_get_time() + notifies sampler</text>
+
+  <!-- sampler task -->
+  <rect x="286" y="208" width="284" height="62" rx="7" fill="#ffffff" stroke="#1d4ed8" stroke-width="1.5"/>
+  <text x="428" y="227" text-anchor="middle" font-size="12.5" font-weight="700" fill="#1e3a8a">[sampler] prio 22 • 4 KB</text>
+  <text x="428" y="244" text-anchor="middle" font-size="10.5" fill="#334155">7 B burst (INT_STATUS + accel), skips noise pulses</text>
+  <text x="428" y="259" text-anchor="middle" font-size="10.5" fill="#334155">Overruns from Δt • 20-err / 20 ms fault recovery</text>
+
+  <!-- Sample Queue -->
+  <rect x="314" y="288" width="228" height="34" rx="6" fill="#e0f2fe" stroke="#0284c7" stroke-width="1.2"/>
+  <text x="428" y="309" text-anchor="middle" font-size="11" font-weight="600" fill="#0369a1">Sample Queue (512 samples, 12 KB)</text>
+
+  <!-- window task -->
+  <rect x="286" y="340" width="284" height="58" rx="7" fill="#ffffff" stroke="#1d4ed8" stroke-width="1.5"/>
+  <text x="428" y="359" text-anchor="middle" font-size="12.5" font-weight="700" fill="#1e3a8a">[window] prio 5 • 4 KB</text>
+  <text x="428" y="376" text-anchor="middle" font-size="10.5" fill="#334155">Gap-free 256-sample windows (discards on gap)</text>
+  <text x="428" y="391" text-anchor="middle" font-size="10.5" fill="#334155">Double-buffer index → dsp  |  DATA v2 + CRC32</text>
+
+  <!-- dsp task -->
+  <rect x="286" y="418" width="284" height="92" rx="7" fill="#ffffff" stroke="#1d4ed8" stroke-width="1.5"/>
+  <text x="428" y="437" text-anchor="middle" font-size="12.5" font-weight="700" fill="#1e3a8a">[dsp] prio 4 • 4 KB</text>
+  <text x="428" y="454" text-anchor="middle" font-size="10.5" fill="#334155">59 features (esp-dsp FFT, ~0.95 ms)</text>
+  <text x="428" y="470" text-anchor="middle" font-size="10.5" fill="#334155">Idle gate (&lt;2.5 log10 pwr) → 17 ori_indep feats</text>
+  <text x="428" y="486" text-anchor="middle" font-size="10.5" fill="#334155">int8 NN (3.6 KB, ~0.40 ms) + Tree (13 nodes, ~9 us)</text>
+  <text x="428" y="502" text-anchor="middle" font-size="10.5" fill="#334155">Health EMA (8-win) + 3-win debounce → RESULT/EVENT</text>
+
+  <!-- Core 1 internal arrows -->
+  <line x1="428" y1="188" x2="428" y2="206" stroke="#1d4ed8" stroke-width="1.8" marker-end="url(#arrow-blue)"/>
+  <line x1="428" y1="270" x2="428" y2="286" stroke="#1d4ed8" stroke-width="1.8" marker-end="url(#arrow-blue)"/>
+  <line x1="428" y1="322" x2="428" y2="338" stroke="#1d4ed8" stroke-width="1.8" marker-end="url(#arrow-blue)"/>
+  <line x1="428" y1="398" x2="428" y2="416" stroke="#1d4ed8" stroke-width="1.8" marker-end="url(#arrow-blue)"/>
+
+  <!-- Sensor to Core 1 arrows -->
+  <path d="M 212 342 L 240 342 L 240 165 L 284 165" fill="none" stroke="#1d4ed8" stroke-width="1.8" marker-end="url(#arrow-blue)"/>
+  <text x="220" y="157" font-size="10" font-weight="600" fill="#1e40af">INT</text>
+
+  <path d="M 212 275 L 260 275 L 260 239 L 284 239" fill="none" stroke="#334155" stroke-width="1.8" marker-end="url(#arrow)"/>
+  <text x="218" y="268" font-size="10" font-weight="600" fill="#334155">I2C</text>
+
+  <!-- ================= CORE 0: CONNECTIVITY + CONSOLE ================= -->
+  <rect x="606" y="106" width="274" height="418" rx="10" fill="#f0fdfa" stroke="#0d9488" stroke-width="1.6"/>
+  <text x="743" y="128" text-anchor="middle" font-size="13" font-weight="700" fill="#115e59">CORE 0: Connectivity &amp; Console</text>
+
+  <!-- Wi-Fi / lwIP / MQTT -->
+  <rect x="624" y="142" width="238" height="66" rx="7" fill="#ccfbf1" stroke="#0f766e" stroke-width="1.4"/>
+  <text x="743" y="164" text-anchor="middle" font-size="12" font-weight="700" fill="#134e4a">Wi-Fi (prio 23) + lwIP + MQTT</text>
+  <text x="743" y="182" text-anchor="middle" font-size="10.5" fill="#115e59">Reconnect backoff 1 s → 30 s</text>
+  <text x="743" y="198" text-anchor="middle" font-size="10.5" fill="#115e59">SNTP wall-clock timestamps</text>
+
+  <!-- uplink task -->
+  <rect x="624" y="232" width="238" height="122" rx="7" fill="#ffffff" stroke="#0f766e" stroke-width="1.5"/>
+  <text x="743" y="252" text-anchor="middle" font-size="12.5" font-weight="700" fill="#134e4a">[uplink] prio 3 • 4 KB</text>
+  <text x="743" y="271" text-anchor="middle" font-size="10.5" fill="#334155">Report queue (len 8, non-blocking)</text>
+  <text x="743" y="290" text-anchor="middle" font-size="10.5" fill="#334155">• status: retained + 30 s + LWT</text>
+  <text x="743" y="307" text-anchor="middle" font-size="10.5" fill="#334155">• event: QoS 1 + 16-event offline ring</text>
+  <text x="743" y="324" text-anchor="middle" font-size="10.5" fill="#334155">• metrics: QoS 0 every 60 s</text>
+  <text x="743" y="341" text-anchor="middle" font-size="10" fill="#64748b">Publishes state/events only (no raw data)</text>
+
+  <!-- console + UART driver -->
+  <rect x="624" y="384" width="238" height="126" rx="7" fill="#ffffff" stroke="#0f766e" stroke-width="1.5"/>
+  <text x="743" y="405" text-anchor="middle" font-size="12.5" font-weight="700" fill="#134e4a">[console] prio 2 • 4 KB</text>
+  <text x="743" y="424" text-anchor="middle" font-size="10.5" fill="#334155">16 KB UART TX ring buffer</text>
+  <text x="743" y="441" text-anchor="middle" font-size="10.5" fill="#334155">One uart_write_bytes() per line</text>
+  <text x="743" y="460" text-anchor="middle" font-size="10.5" fill="#334155">Commands: label, status,</text>
+  <text x="743" y="476" text-anchor="middle" font-size="10.5" fill="#334155">uplink, wifi on|off, help</text>
+  <text x="743" y="495" text-anchor="middle" font-size="10" fill="#64748b">921600 baud USB-UART</text>
+
+  <!-- Cross-core arrows -->
+  <!-- dsp -> uplink (queue, no wait) -->
+  <path d="M 570 456 L 594 456 L 594 293 L 622 293" fill="none" stroke="#0f766e" stroke-width="1.8" marker-end="url(#arrow-teal)"/>
+  <text x="598" y="366" font-size="9.5" font-weight="600" fill="#0f766e" transform="rotate(-90 598 366)">uplink_report() (no wait)</text>
+
+  <!-- uplink <-> wifi/mqtt -->
+  <line x1="743" y1="232" x2="743" y2="210" stroke="#0f766e" stroke-width="1.8" marker-end="url(#arrow-teal)"/>
+
+  <!-- window / dsp -> UART TX -->
+  <path d="M 570 374 L 584 374 L 584 440 L 622 440" fill="none" stroke="#334155" stroke-width="1.5" stroke-dasharray="4,2" marker-end="url(#arrow)"/>
+
+  <!-- ================= RIGHT: EXTERNAL CLIENTS ================= -->
+  <!-- MQTT Broker -->
+  <rect x="918" y="138" width="182" height="100" rx="8" fill="#ffffff" stroke="#0f766e" stroke-width="1.6"/>
+  <text x="1009" y="162" text-anchor="middle" font-size="13" font-weight="700" fill="#134e4a">MQTT Broker</text>
+  <text x="1009" y="182" text-anchor="middle" font-size="10.5" fill="#334155">pdm/&lt;mac&gt;/status</text>
+  <text x="1009" y="198" text-anchor="middle" font-size="10.5" fill="#334155">pdm/&lt;mac&gt;/event</text>
+  <text x="1009" y="214" text-anchor="middle" font-size="10.5" fill="#334155">pdm/&lt;mac&gt;/metrics</text>
+  <text x="1009" y="230" text-anchor="middle" font-size="9.5" fill="#64748b">default: broker.hivemq.com</text>
+
+  <!-- Python Dashboard -->
+  <rect x="918" y="268" width="182" height="76" rx="8" fill="#ecfdf5" stroke="#059669" stroke-width="1.6"/>
+  <text x="1009" y="293" text-anchor="middle" font-size="12.5" font-weight="700" fill="#065f46">Live Dashboard</text>
+  <text x="1009" y="311" text-anchor="middle" font-size="10.5" fill="#047857">dashboard/dashboard.py</text>
+  <text x="1009" y="328" text-anchor="middle" font-size="10" fill="#065f46">State, trend, events &amp; replay</text>
+
+  <!-- PC Host Tools -->
+  <rect x="918" y="394" width="182" height="106" rx="8" fill="#ffffff" stroke="#475569" stroke-width="1.5"/>
+  <text x="1009" y="418" text-anchor="middle" font-size="12.5" font-weight="700" fill="#1e293b">PC Serial Tools</text>
+  <text x="1009" y="438" text-anchor="middle" font-size="10.5" fill="#334155">tools/record_session.py</text>
+  <text x="1009" y="454" text-anchor="middle" font-size="10.5" fill="#334155">tools/log_to_csv.py</text>
+  <text x="1009" y="470" text-anchor="middle" font-size="10.5" fill="#334155">tools/live_eval.py</text>
+  <text x="1009" y="486" text-anchor="middle" font-size="10.5" fill="#334155">tools/inspect_data.py</text>
+
+  <!-- External Arrows -->
+  <line x1="862" y1="175" x2="916" y2="175" stroke="#0f766e" stroke-width="1.8" marker-end="url(#arrow-teal)"/>
+  <line x1="1009" y1="238" x2="1009" y2="266" stroke="#059669" stroke-width="1.8" marker-end="url(#arrow-teal)"/>
+  <line x1="862" y1="447" x2="916" y2="447" stroke="#334155" stroke-width="1.8" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
+  <text x="890" y="438" text-anchor="middle" font-size="9.5" font-weight="600" fill="#334155">UART</text>
+</svg>

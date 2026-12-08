@@ -1,9 +1,12 @@
 # docs
 
+- [RESULTS.md](RESULTS.md): full Phase 1–3 hardware benchmarks, datasets (`day1`–`day4`), and ML ablation tables.
+- [LESSONS.md](LESSONS.md): six hardware and ML problems diagnosed by measurement.
+- [REFERENCE.md](REFERENCE.md): sensor configuration, mock vs real, sampling design, DATA line format, recording a dataset, reading the log lines.
 - [AUDIT.md](AUDIT.md): Week 1 code audit, the problems found and how they were fixed.
 - [DATA_PROTOCOL.md](DATA_PROTOCOL.md): real-data collection protocol (mounting, fault setups, variations, multi-day split).
-
-Put block diagrams, wiring photos, benchmark tables and design notes here.
+- [architecture.svg](architecture.svg): dual-core hardware & FreeRTOS firmware block diagram.
+- `figures/`: FFT spectra (`day1`–`day4`), live confusion matrices (`live2_confusion_matrices.png`), and LOSO per-session accuracy (`loso_per_session_accuracy.png`).
 
 ## Design decisions (worth explaining in interviews)
 
