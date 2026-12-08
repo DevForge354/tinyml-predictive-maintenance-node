@@ -100,6 +100,10 @@ typedef struct {
 } health_tracker_t;
 
 void health_init(health_tracker_t *h);
+
+/** Forget the current run of identical predictions (call on idle windows), so a
+ *  run cannot continue across a motor stop. Keeps the score and reported state. */
+void health_reset_run(health_tracker_t *h);
 health_event_t health_update(health_tracker_t *h, const inference_result_t *r);
 
 /**

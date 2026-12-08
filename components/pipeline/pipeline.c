@@ -87,6 +87,7 @@ static const char *TAG = "pipeline";
 #define DSP_PRIO         4   // below the window task (5): DSP never delays window collection
 #define DSP_CORE         1
 #define DSP_STACK        4096   // snprintf of floats + TFLM Invoke
+#define SPINUP_WINDOWS   8   // ~2 s after idle -> running: no health/event updates
 #define FEAT_BLOCK       100 // feat_us min/avg/max are reported over blocks of this many windows
 
 #if CONFIG_PROJECT_STREAM_RAW
@@ -425,7 +426,25 @@ static void sampler_task(void *arg)
             continue;
         }
 
+        // Read first: in data-ready mode the sensor says whether this pulse really
+        // carried a new sample (motor noise on the INT wire creates fake pulses).
+        sample_t s = { .t_us = now_us };
+        esp_err_t err = sensor_read_accel(&s.ax, &s.ay, &s.az);
+        if (err == ESP_ERR_NOT_FINISHED) {
+            continue;   // spurious pulse: no slot, no sample (counted by the driver)
+        }
+
+#if USE_DRDY
+        // Missed samples from elapsed time, not from the notification count: a
+        // fake pulse also increments the count, which would fake an overrun.
+        uint32_t missed = 0;
+        if (last_us != 0) {
+            const uint32_t elapsed = (uint32_t)((now_us - last_us + PERIOD_US / 2) / PERIOD_US);
+            missed = elapsed > 1 ? elapsed - 1 : 0;
+        }
+#else
         uint32_t missed = ticks - 1;
+#endif
         seq += missed;
 
         uint32_t period = 0;
@@ -435,8 +454,7 @@ static void sampler_task(void *arg)
         }
         last_us = now_us;
 
-        sample_t s = { .t_us = now_us, .seq = seq++ };
-        esp_err_t err = sensor_read_accel(&s.ax, &s.ay, &s.az);
+        s.seq = seq++;
         bool queued = false;
         if (err == ESP_OK) {
             consec_errors = 0;
@@ -452,7 +470,11 @@ static void sampler_task(void *arg)
         }
 
         portENTER_CRITICAL(&s_st_lock);
+#if USE_DRDY
+        s_st.slots += 1 + missed;   // real sample slots, fake pulses excluded
+#else
         s_st.slots += ticks;
+#endif
         s_st.overruns += missed;
         if (have_period) {
             if (period < s_st.period_min_us) s_st.period_min_us = period;
@@ -634,14 +656,14 @@ static void report(snapshot_t *prev, uint32_t windows, uint32_t win_discarded,
              cur.st.dropped, cur.st.overruns, cur.st.read_errors, *q_peak, QUEUE_LEN);
     ESP_LOGI("health", "src=%s windows=%" PRIu32 " discarded=%" PRIu32 " gap_samples=%" PRIu32
              " | down=%" PRIu32 " down_slots=%" PRIu32 " recov=%" PRIu32
-             " i2c_err=%" PRIu32 " dup=%" PRIu32 " sat=%" PRIu32 " stuck=%" PRIu32
+             " i2c_err=%" PRIu32 " dup=%" PRIu32 " spur=%" PRIu32 " sat=%" PRIu32 " stuck=%" PRIu32
              " | feat_us=%" PRIu32 "/%" PRIu32 "/%" PRIu32 " (min/avg/max, n=%" PRIu32 ")"
              " infer_us=%" PRIu32 "/%" PRIu32 "/%" PRIu32 " (%s)"
              " feat_done=%" PRIu32 " idle=%" PRIu32 " feat_skip=%" PRIu32
              " | stack_free sampler=%u window=%u dsp=%u console=%u",
              sensor_backend_name(), windows, win_discarded, gap_samples,
              cur.st.sensor_down, cur.st.down_slots, d.recoveries,
-             d.i2c_errors, d.duplicates, d.saturated, d.stuck_events,
+             d.i2c_errors, d.duplicates, d.spurious, d.saturated, d.stuck_events,
              f_min, f_avg, f_max, f_n, i_min, i_avg, i_max,
              inference_model_name(inference_primary_model()), fs.done, fs.idle, fs.skipped,
              (unsigned)uxTaskGetStackHighWaterMark(s_sampler_task),
@@ -714,6 +736,7 @@ static void dsp_task(void *arg)
     const model_kind_t primary = inference_primary_model();
     const model_kind_t other = primary == MODEL_NN ? MODEL_TREE : MODEL_NN;
     int idle_run = 0;   // consecutive idle windows (state "idle" after HEALTH_DEBOUNCE)
+    int spinup_left = 0;   // windows still ignored by health/events after the motor started
     esp_task_wdt_add(NULL);
 
     for (;;) {
@@ -753,6 +776,8 @@ static void dsp_task(void *arg)
             blk_add(&s_feat.feat, feat_us);
             portEXIT_CRITICAL(&s_st_lock);
             idle_run++;
+            health_reset_run(&s_health);   // a fault run must not continue across a stop
+            spinup_left = SPINUP_WINDOWS;
             const uplink_report_t ur = {
                 .window_id = msg.window_id,
                 .state = idle_run >= HEALTH_DEBOUNCE ? "idle" : inference_class_name(s_health.reported),
@@ -777,7 +802,15 @@ static void dsp_task(void *arg)
 #else
         (void)other;
 #endif
-        health_event_t ev = health_update(&s_health, &r);
+        // Start-up guard: measured, the first ~5 windows (1.3 s) after the motor starts
+        // look like "loose" (the propeller is still spinning up). They are classified
+        // and printed, but do not move the health score or raise events.
+        health_event_t ev = HEALTH_EVENT_NONE;
+        if (spinup_left > 0) {
+            spinup_left--;
+        } else {
+            ev = health_update(&s_health, &r);
+        }
 
         emit_line(snprintf(s_result_line, sizeof(s_result_line),
                            "RESULT,%" PRIu32 ",%s,%.3f,%.3f,%.3f,%.1f,%u,%s,%s,%s\n",

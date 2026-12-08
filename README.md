@@ -5,7 +5,7 @@ classifies its health on-device (**normal / imbalance / loose mount**) with a
 TinyML model. It publishes only fault events and a health score over MQTT.
 
 > **Status: Week 3: on-device features and inference done and tested live (Phases
-> 3A/3B); Wi-Fi + MQTT uplink working (3C), router-off test pending.** The ESP32 samples at 1 kHz, computes 59 features and runs a
+> 3A/3B); Wi-Fi + MQTT uplink working and router-off tested (3C).** The ESP32 samples at 1 kHz, computes 59 features and runs a
 > 3.6 KB int8 neural network (or the decision-tree baseline) on every window, verified
 > against Python on the device, and reports "idle" when the motor is off. Live on a new
 > motor and rebuild: 92 % (NN) / 89 % (tree) over 180 windows. Across the 4 recording
@@ -559,7 +559,34 @@ i.e. ~0.01 % of samples, each burst discarding one window); the cause is not yet
 Connecting to a phone hotspot: the first attempt fails (reason 202, auth fail), the
 retry succeeds; IP after 4-11 s, MQTT after 5-13 s.
 
-**Router-off test: not yet done** (reconnect time, events kept while offline).
+**Router-off test (2026-12-09).** Phone hotspot switched off for ~3 min while the fault
+state was changed on the rig (weight on, weight off); serial log on the node, plus an
+independent MQTT subscriber on the laptop (on a different network).
+
+| Measurement | Result |
+|---|---|
+| Broker publishes the last will `{"state":"offline"}` | **16 s** after the link was lost (keepalive 15 s; the broker waits up to 1.5x) |
+| Events raised while offline | **5 raised, 5 delivered, 0 lost**, in order, original timestamps, `"buffered":true` |
+| Reconnect once the AP was visible again | AP found -> IP 2.4 s -> MQTT 5.3 s -> ring flushed 0.2 s later (**~7.9 s**) |
+| Extra delay from the backoff | up to 30 s (retries had backed off to the 30 s maximum) |
+| Sampling during the outage | 0 dropped; health score and state kept updating |
+
+Found during this test, then fixed and re-tested the same day:
+
+| Problem (run 1) | Fix | Run 2 (same procedure) |
+|---|---|---|
+| Motor noise on the INT wire: extra data-ready pulses, tick rate 1,007-1,017 Hz, periods down to 0-30 us | the driver reads INT_STATUS (0x3A) in the same burst as the sample; no "new data" flag = noise pulse, skipped and counted (`spur`); missed samples counted from elapsed time, not from the pulse count | tick rate 999.3 Hz with the motor on; ~1,450 noise pulses rejected (~15/s) |
+| False "loose" events at motor start (spin-up looks like rattling, ~5 windows) and one from a "loose" run continuing across a motor stop | no health/event updates for 8 windows (~2 s) after idle -> running; idle windows reset the debounce run | 2 events, both correct (fault imbalance with the weight on, cleared after removing it); 0 false alarms |
+| (run 2 outage) | – | 2 of 2 offline events delivered; AP found -> IP -> MQTT in 6.6 s, flush 0.14 s later |
+
+**Still open: motor noise also reaches the I2C bus.** In run 2, with the motor on: 62 I2C
+read errors (one 2.2 s sensor dropout, recovered automatically), ~250 duplicate readings,
+sample-time jitter 140-300 us (bursts ~950 us; 6 us with the motor off), and ~28 % of
+windows discarded for gaps. Classification and events were still correct, and the
+day1-day4 datasets are unaffected (all intervals 973-1,001 us), so this is specific to the
+replacement motor and today's wiring. The fix is electrical, not software: a 0.1 uF
+capacitor across the motor terminals, short I2C/INT wires routed away from the motor
+leads, and more distance between motor and sensor.
 
 ## Known limitations
 
@@ -598,5 +625,5 @@ retry succeeds; IP after 4-11 s, MQTT after 5-13 s.
 - [x] Week 1: sensor driver with fault recovery, 1 kHz FreeRTOS sampling, mock mode, validated CSV logger
 - [x] Week 2: dataset (3 classes x 4 sessions, 1,800 windows), orientation-independent features, LOSO ablation, int8 TFLite export
   (mean held-out accuracy 75 %, 60–99 % per session; imbalance vs loose across sessions still open)
-- [ ] Week 3: on-device features + inference (done; live test 92 % NN / 89 % tree on a new rebuild), MQTT uplink (working; router-off test pending)
+- [ ] Week 3: on-device features + inference (done; live test 92 % NN / 89 % tree on a new rebuild), MQTT uplink (router-off test: 5/5 events delivered after the outage)
 - [ ] Week 4: dashboard, demo video, write-up

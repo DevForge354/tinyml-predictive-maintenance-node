@@ -199,6 +199,11 @@ void health_init(health_tracker_t *h)
     h->reported = FAULT_NORMAL;
 }
 
+void health_reset_run(health_tracker_t *h)
+{
+    h->run_len = 0;
+}
+
 health_event_t health_update(health_tracker_t *h, const inference_result_t *r)
 {
     const float alpha = 2.0f / (HEALTH_EMA_WINDOWS + 1);

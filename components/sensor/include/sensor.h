@@ -26,6 +26,7 @@ typedef struct {
     uint32_t saturated;    ///< samples with any axis at +-full scale
     uint32_t stuck_events; ///< times the output was frozen long enough to declare a fault
     uint32_t recoveries;   ///< successful re-initialisations after a fault
+    uint32_t spurious;     ///< data-ready pulses with no new sample behind them (noise on INT)
 } sensor_diag_t;
 
 /** Initialise the selected sensor backend. Call once before sensor_read_accel(). */
@@ -34,7 +35,9 @@ esp_err_t sensor_init(void);
 /**
  * Read one accelerometer sample.
  * @param[out] ax,ay,az Acceleration in g (1 g = 9.81 m/s^2).
- * @return ESP_OK, an I2C error, or ESP_ERR_INVALID_RESPONSE if the output is frozen.
+ * @return ESP_OK, an I2C error, ESP_ERR_INVALID_RESPONSE if the output is frozen, or
+ *         ESP_ERR_NOT_FINISHED (data-ready sampling only) if the sensor has no new sample:
+ *         the pulse that woke the caller was noise, not a sample. Skip it.
  */
 esp_err_t sensor_read_accel(float *ax, float *ay, float *az);
 

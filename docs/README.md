@@ -91,3 +91,13 @@ Put block diagrams, wiring photos, benchmark tables and design notes here.
   through the UART driver, which on the sampler's core made it miss ~3 samples/s. One
   `uart_write_bytes()` per line removed both. Final split: core 1 = acquisition + ML,
   core 0 = connectivity.
+- **The sensor confirms each sample, not the interrupt wire (Phase 3C).** With the
+  replacement motor, noise on the INT wire produced fake data-ready pulses (tick rate up
+  to 1,017 Hz). The data-ready flag (INT_STATUS, 0x3A) sits directly before the accel
+  registers, so reading 7 bytes instead of 6 tells the sampler whether a pulse carried a
+  real sample, at no extra I2C transaction. Missed samples are now counted from elapsed
+  time, because fake pulses also inflate the notification count.
+- **Events ignore the motor's start-up.** Spin-up windows look like a loose mount, so the
+  first ~2 s after idle -> running neither move the health score nor raise events, and
+  a run of identical predictions cannot continue across a stop. Measured: false "loose"
+  alarms at every start before; none after.

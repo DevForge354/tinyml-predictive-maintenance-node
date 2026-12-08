@@ -13,6 +13,11 @@
  *    synchronised (see README, Known limitations).
  *  - "Stuck" = STUCK_LIMIT duplicates in a row: the chip has stopped updating
  *    (brown-out, lost configuration, or a bus returning constant data).
+ *  - "Spurious" (data-ready sampling only): INT_STATUS (0x3A, directly before the
+ *    accel registers, so it comes in the same burst read) says no new sample.
+ *    Measured with the motor running: noise on the INT wire produced extra pulses
+ *    (tick rate up to 1,017 Hz, periods down to 0 us). Reading INT_STATUS also
+ *    clears it, so the next real sample sets it again.
  */
 #include "sdkconfig.h"
 
@@ -34,6 +39,7 @@ static const char *TAG = "mpu6050";
 #define REG_ACCEL_CONFIG 0x1C
 #define REG_INT_PIN_CFG  0x37
 #define REG_INT_ENABLE   0x38
+#define REG_INT_STATUS   0x3A   // bit 0: new data ready; cleared by reading it
 #define REG_ACCEL_XOUT_H 0x3B
 #define REG_PWR_MGMT_1   0x6B
 #define REG_WHO_AM_I     0x75
@@ -206,14 +212,21 @@ esp_err_t mpu6050_recover(void)
 
 esp_err_t mpu6050_read_accel(float *ax, float *ay, float *az)
 {
-    uint8_t raw[6];
-    esp_err_t err = read_regs(REG_ACCEL_XOUT_H, raw, sizeof(raw));
+    uint8_t buf[7];   // INT_STATUS + 6 accel bytes in one transfer
+    esp_err_t err = read_regs(REG_INT_STATUS, buf, sizeof(buf));
     if (err != ESP_OK) {
         s_diag.i2c_errors++;
         return err;
     }
+#if CONFIG_PROJECT_SAMPLING_DRDY
+    if ((buf[0] & 0x01) == 0) {
+        s_diag.spurious++;
+        return ESP_ERR_NOT_FINISHED;   // woken by noise: no new sample
+    }
+#endif
+    const uint8_t *raw = buf + 1;
 
-    if (memcmp(raw, s_last_raw, sizeof(raw)) == 0) {
+    if (memcmp(raw, s_last_raw, sizeof(s_last_raw)) == 0) {
         s_diag.duplicates++;
         if (++s_same_count == STUCK_LIMIT) {
             s_diag.stuck_events++;
@@ -223,7 +236,7 @@ esp_err_t mpu6050_read_accel(float *ax, float *ay, float *az)
         }
     } else {
         s_same_count = 0;
-        memcpy(s_last_raw, raw, sizeof(raw));
+        memcpy(s_last_raw, raw, sizeof(s_last_raw));
     }
 
     // Each axis is a big-endian two's-complement 16-bit value. The cast to
