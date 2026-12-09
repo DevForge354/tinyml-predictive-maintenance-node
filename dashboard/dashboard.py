@@ -497,7 +497,9 @@ class DashboardView:
                 self.ax_trend.set_xlim(xmin - 0.02 * span, xmax + 0.03 * span)
 
             if ds.use_wall_time:
-                self.ax_trend.xaxis.set_major_formatter(mdates.DateFormatter("%H:%M:%S"))
+                # matplotlib stores dates as UTC; without tz= the labels would be UTC too.
+                self.ax_trend.xaxis.set_major_formatter(
+                    mdates.DateFormatter("%H:%M:%S", tz=datetime.now().astimezone().tzinfo))
                 self.ax_trend.set_xlabel("Local time")
             else:
                 self.ax_trend.set_xlabel("Elapsed replay time (s)")
