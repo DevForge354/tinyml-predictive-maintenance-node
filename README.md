@@ -58,7 +58,19 @@ Check the boot log for:
 
 Runtime console commands (at `921600` baud): `help`, `status`, `uplink`, `wifi on|off`, `label normal|imbalance|loose`.
 
-### 3. Run the live dashboard (or offline replay)
+### 3. Run a live dashboard (or offline replay)
+
+#### Option A: Browser web dashboard (`dashboard/web/`, tested with replay and with the live node)
+
+No build step or `npm` needed — open [`dashboard/web/index.html`](dashboard/web/index.html) in Chrome/Edge or serve it locally:
+
+```powershell
+python -m http.server 8000 -d dashboard/web
+```
+
+Open `http://localhost:8000/?id=<12-hex-mac>&broker=ws://broker.hivemq.com:8000/mqtt` for live MQTT over WebSockets (subscribes only to `pdm/<id>/#`), switch between 4 themes (*Industrial dark*, *Glass*, *Clean light*, *Blueprint*), record live `.jsonl` sessions, or click **Replay** and load `data/live/results_live2.csv` offline. See [dashboard/web/README.md](dashboard/web/README.md).
+
+#### Option B: Python desktop dashboard (`dashboard/dashboard.py`)
 
 Install dashboard dependencies (Python 3.10+):
 
@@ -128,7 +140,7 @@ components/pipeline/   data-ready sampler, gap-free windowing, DATA v2 + CRC32, 
 components/features/   C port of ml/features.py (esp-dsp FFT) + boot self-test
 components/inference/  TFLite Micro int8 NN + decision tree, idle gate, health EMA, events
 components/uplink/     Wi-Fi + MQTT client, retained status/LWT, 16-event offline ring, metrics
-dashboard/             Live MQTT & offline log-replay dashboard (paho-mqtt + matplotlib)
+dashboard/             Python live/replay MQTT dashboard (dashboard.py) + 4-theme web UI (dashboard/web/)
 ml/                    Feature extraction, LOSO ablation, int8 TFLite & tree export (ml/README.md)
 tools/                 record_session.py, log_to_csv.py, live_eval.py, inspect_data.py, plot_results.py
 docs/                  RESULTS.md, LESSONS.md, DATA_PROTOCOL.md, AUDIT.md, architecture.svg, figures/

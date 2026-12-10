@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="industrial">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>TinyML Predictive Maintenance Node — Live Dashboard</title>
+  <link rel="stylesheet" href="styles.css?v=11">
+  <script src="https://cdn.jsdelivr.net/npm/mqtt@5.17.0/dist/mqtt.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Connection & Controls Bar -->
+    <header class="conn-bar card">
+      <div class="conn-left">
+        <div class="brand">
+          <span class="brand-dot" id="conn-dot"></span>
+          <span class="brand-title">TinyML PdM Node</span>
+        </div>
+        <div class="conn-meta">
+          <span class="meta-chip" title="MQTT Broker"><span class="meta-label">Broker</span> <code id="bar-broker">ws://broker.hivemq.com:8000/mqtt</code></span>
+          <span class="meta-chip" title="Subscribed Topic"><span class="meta-label">Node</span> <code id="bar-node">—</code></span>
+          <span class="status-pill" id="bar-status" data-status="standby">Standby</span>
+          <span class="meta-chip" title="Last Message Time"><span class="meta-label">Last msg</span> <span id="bar-last-msg">—</span></span>
+        </div>
+      </div>
+
+      <div class="conn-controls">
+        <label class="theme-picker" for="theme-select">
+          <span>Theme</span>
+          <select id="theme-select" aria-label="Dashboard theme">
+            <option value="industrial">Industrial dark</option>
+            <option value="glass">Glass</option>
+            <option value="light">Clean light</option>
+            <option value="blueprint">Blueprint</option>
+          </select>
+        </label>
+
+        <button type="button" class="btn btn-secondary" id="btn-record" title="Record incoming live MQTT messages to JSONL" disabled>
+          <span class="rec-dot"></span><span id="btn-record-label">Record</span>
+        </button>
+
+        <button type="button" class="btn btn-secondary" id="btn-replay">Replay</button>
+        <input type="file" id="replay-file" accept=".csv,.jsonl,.log,.txt" hidden>
+
+        <button type="button" class="btn btn-primary" id="btn-settings" aria-expanded="false" aria-controls="settings-panel">Settings</button>
+      </div>
+    </header>
+
+    <!-- Collapsible Settings Panel -->
+    <section class="settings-panel card hidden" id="settings-panel" aria-label="MQTT connection settings">
+      <form id="settings-form" class="settings-form">
+        <div class="field">
+          <label for="input-broker">Broker WebSocket URL</label>
+          <input id="input-broker" type="text" placeholder="ws://broker.hivemq.com:8000/mqtt" autocomplete="off" spellcheck="false">
+          <div class="presets">
+            <button type="button" class="preset-btn" data-broker="ws://broker.hivemq.com:8000/mqtt">HiveMQ WS (:8000)</button>
+            <button type="button" class="preset-btn" data-broker="wss://broker.hivemq.com:8884/mqtt">HiveMQ WSS (:8884)</button>
+          </div>
+        </div>
+        <div class="field">
+          <label for="input-node-id">Node ID (12-hex MAC from boot log, subscribes only to <code>pdm/&lt;id&gt;/#</code>)</label>
+          <input id="input-node-id" type="text" placeholder="e.g. 383e514731dc" autocomplete="off" spellcheck="false">
+        </div>
+        <div class="settings-actions">
+          <button type="submit" class="btn btn-primary" id="btn-connect">Connect</button>
+          <button type="button" class="btn btn-secondary" id="btn-disconnect" disabled>Disconnect</button>
+          <span class="settings-error" id="settings-error" role="alert"></span>
+        </div>
+      </form>
+      <fieldset class="fx-settings">
+        <legend>Effects</legend>
+        <label class="fx-toggle"><input type="checkbox" id="fx-toggle-bg"> Live wallpaper (reacts to the machine state)</label>
+        <label class="fx-toggle"><input type="checkbox" id="fx-toggle-alerts"> Alert pop-ups</label>
+        <label class="fx-toggle"><input type="checkbox" id="fx-toggle-sound"> Alert sound</label>
+        <label class="fx-toggle"><input type="checkbox" id="fx-toggle-notify"> Desktop notification when this tab is in the background</label>
+        <button type="button" class="btn btn-secondary btn-sm" id="fx-test-alert" title="Shows a pop-up marked TEST; no data is changed">Test alert</button>
+        <span class="fx-reduced-note hidden" id="fx-reduced-note">Your system asks for reduced motion: the wallpaper is shown as a still image.</span>
+      </fieldset>
+    </section>
+
+    <!-- Replay Mode Banner -->
+    <div class="replay-banner hidden" id="replay-banner" role="status">
+      <div class="replay-info">
+        <span class="replay-badge">REPLAY</span>
+        <span id="replay-status-text">Offline playback — not live hardware telemetry</span>
+      </div>
+      <div class="replay-actions">
+        <label class="speed-picker" for="replay-speed">
+          <span>Speed</span>
+          <select id="replay-speed" aria-label="Replay speed">
+            <option value="1">1x</option>
+            <option value="2" selected>2x</option>
+            <option value="5">5x</option>
+          </select>
+        </label>
+        <button type="button" class="btn btn-sm" id="btn-replay-pause">Pause</button>
+        <button type="button" class="btn btn-sm" id="btn-replay-stop">Exit Replay</button>
+      </div>
+    </div>
+
+    <!-- Main Dashboard Grid -->
+    <main class="dash-grid">
+      <!-- 1. Machine State Card -->
+      <section class="card state-card" id="state-card" data-state="waiting" aria-label="Machine state">
+        <div class="card-header">
+          <h2>Machine State</h2>
+          <span class="badge-subtle" id="state-source">waiting</span>
+        </div>
+        <div class="state-body">
+          <div class="state-icon-wrap" id="state-icon" aria-hidden="true"></div>
+          <div class="state-text-wrap">
+            <div class="state-name" id="state-name">WAITING</div>
+            <div class="state-desc" id="state-desc">Connect to a node or load a replay log</div>
+          </div>
+        </div>
+        <div class="state-footer">
+          <span>Topic: <code id="state-topic">pdm/&lt;id&gt;/status</code></span>
+          <span id="state-uptime">Uptime: —</span>
+        </div>
+      </section>
+
+      <!-- 2. Health Gauge + Trend -->
+      <section class="card health-card" aria-label="Health score and trend">
+        <div class="card-header">
+          <h2>Health Score</h2>
+          <span class="badge-subtle">8-window EMA of 100 × P(normal)</span>
+        </div>
+        <div class="health-layout">
+          <div class="gauge-wrap">
+            <svg class="gauge-svg" viewBox="0 0 220 145" role="img" aria-label="Health score radial gauge">
+              <path class="gauge-track" d="M 24 122 A 86 86 0 0 1 196 122" fill="none" stroke-width="16" stroke-linecap="round"/>
+              <path class="gauge-fill" id="gauge-fill" d="M 24 122 A 86 86 0 0 1 196 122" fill="none" stroke-width="16" stroke-linecap="round"/>
+              <g class="gauge-needle-group" id="gauge-needle" transform="rotate(-90 110 122)">
+                <line x1="110" y1="122" x2="110" y2="48" stroke-width="3.2" stroke-linecap="round"/>
+                <circle cx="110" cy="122" r="7"/>
+              </g>
+              <text class="gauge-value" id="gauge-value" x="110" y="102" text-anchor="middle">—</text>
+              <text class="gauge-note" id="gauge-note" x="110" y="138" text-anchor="middle">awaiting data</text>
+            </svg>
+          </div>
+          <div class="trend-wrap">
+            <canvas id="health-chart"></canvas>
+          </div>
+        </div>
+      </section>
+
+      <!-- 3. Event Timeline -->
+      <section class="card events-card" aria-label="Event timeline">
+        <div class="card-header">
+          <h2>Event Timeline</h2>
+          <span class="badge-subtle">3-window debounced fault / cleared</span>
+        </div>
+        <div class="event-list" id="event-list">
+          <div class="empty-state" id="events-empty">No fault or cleared events yet.</div>
+        </div>
+      </section>
+
+      <!-- 4. Node Metrics Tiles -->
+      <section class="card metrics-card" aria-label="Node metrics">
+        <div class="card-header">
+          <h2>Node Metrics</h2>
+          <span class="badge-subtle" id="metrics-status">waiting for metrics (every 60 s)</span>
+        </div>
+        <div class="metrics-waiting" id="metrics-waiting">
+          Waiting for metrics (published every 60 s on <code>pdm/&lt;id&gt;/metrics</code>)…
+        </div>
+        <div class="metrics-grid" id="metrics-grid">
+          <div class="metric-tile">
+            <span class="metric-lbl">Sample Rate</span>
+            <span class="metric-val" id="m-rate">—</span>
+            <span class="metric-sub" id="m-windows">windows: —</span>
+          </div>
+          <div class="metric-tile">
+            <span class="metric-lbl">Inference Time</span>
+            <span class="metric-val" id="m-infer">—</span>
+            <span class="metric-sub">int8 NN primary</span>
+          </div>
+          <div class="metric-tile">
+            <span class="metric-lbl">Feature Time</span>
+            <span class="metric-val" id="m-feat">—</span>
+            <span class="metric-sub">59 features (esp-dsp)</span>
+          </div>
+          <div class="metric-tile">
+            <span class="metric-lbl">Dropped / Overruns</span>
+            <span class="metric-val" id="m-losses">—</span>
+            <span class="metric-sub" id="m-errors">read_err: — · down: —</span>
+          </div>
+          <div class="metric-tile">
+            <span class="metric-lbl">Free Heap</span>
+            <span class="metric-val" id="m-heap">—</span>
+            <span class="metric-sub" id="m-heap-min">min: —</span>
+          </div>
+          <div class="metric-tile">
+            <span class="metric-lbl">Wi-Fi RSSI</span>
+            <span class="metric-val" id="m-rssi">—</span>
+            <span class="metric-sub" id="m-wifi">disconnects: —</span>
+          </div>
+          <div class="metric-tile">
+            <span class="metric-lbl">Uptime</span>
+            <span class="metric-val" id="m-uptime">—</span>
+            <span class="metric-sub" id="m-idle">idle windows: —</span>
+          </div>
+          <div class="metric-tile">
+            <span class="metric-lbl">Events Sent / Buffered</span>
+            <span class="metric-val" id="m-events">—</span>
+            <span class="metric-sub" id="m-ev-drop">ring dropped: —</span>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- 6. About Strip -->
+    <footer class="about-strip card">
+      <div>
+        <strong>Measured benchmarks:</strong>
+        Live fan test (one held-out session, 180 windows): <strong>92.2 %</strong> int8 NN (166/180) / <strong>89.4 %</strong> decision tree (161/180).
+        4-session LOSO mean (1,744 windows): <strong>74.7 %</strong> (<strong>60–99 %</strong> per session).
+      </div>
+      <div class="about-caveat">
+        Hardware: ESP32-D0WD-V3 @ 240 MHz + MPU6050/6500 @ 999.2 Hz data-ready · 3,632 B int8 NN
+      </div>
+    </footer>
+  </div>
+
+  <!-- Toast container for new fault notifications -->
+  <div class="toast-host" id="toast-host" aria-live="polite"></div>
+
+  <script src="fx.js?v=11"></script>
+  <script src="app.js?v=11"></script>
+</body>
+</html>
