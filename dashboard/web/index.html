@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>TinyML Predictive Maintenance Node — Live Dashboard</title>
-  <link rel="stylesheet" href="styles.css?v=11">
+  <link rel="stylesheet" href="styles.css?v=12">
   <script src="https://cdn.jsdelivr.net/npm/mqtt@5.17.0/dist/mqtt.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
 </head>
@@ -210,6 +210,64 @@
       </section>
     </main>
 
+    <!-- 5. Insights row (insights.js): built only from status / event / metrics -->
+    <section class="insights-grid" aria-label="Insights">
+      <!-- 5a. State timeline + summary -->
+      <section class="card ins-timeline-card" aria-label="State timeline">
+        <div class="card-header">
+          <h2>State Timeline</h2>
+          <span class="badge-subtle">this session · ▼ = fault event</span>
+        </div>
+        <canvas class="ins-strip" id="ins-strip" aria-label="Machine state over time"></canvas>
+        <div class="ins-strip-axis"><span id="ins-strip-start">—</span><span id="ins-strip-end">—</span></div>
+        <div class="ins-shares" id="ins-shares"></div>
+        <div class="ins-kpis">
+          <div class="ins-kpi"><span class="ins-kpi-lbl">Availability</span><span class="ins-kpi-val" id="ins-avail">—</span><span class="ins-kpi-sub">normal ÷ running time</span></div>
+          <div class="ins-kpi"><span class="ins-kpi-lbl">Faults</span><span class="ins-kpi-val" id="ins-fault-count">0</span><span class="ins-kpi-sub">this session</span></div>
+          <div class="ins-kpi"><span class="ins-kpi-lbl">Since last fault</span><span class="ins-kpi-val" id="ins-since-fault">—</span><span class="ins-kpi-sub">time</span></div>
+          <div class="ins-kpi"><span class="ins-kpi-lbl">Observed</span><span class="ins-kpi-val" id="ins-observed">—</span><span class="ins-kpi-sub">total</span></div>
+        </div>
+      </section>
+
+      <!-- 5b. Fault statistics -->
+      <section class="card ins-faults-card" aria-label="Fault statistics">
+        <div class="card-header">
+          <h2>Fault Statistics</h2>
+          <span class="badge-subtle">from fault / cleared events</span>
+        </div>
+        <div class="ins-faults-layout">
+          <div class="ins-donut-wrap">
+            <canvas id="ins-donut" aria-label="Fault types"></canvas>
+            <div class="ins-donut-center"><span id="ins-donut-total">0</span><small>faults</small></div>
+          </div>
+          <table class="ins-table">
+            <thead><tr><th>Class</th><th>Count</th><th>Avg conf.</th><th>Last seen</th></tr></thead>
+            <tbody id="ins-fault-table"></tbody>
+          </table>
+        </div>
+        <div class="ins-kpis ins-kpis-3">
+          <div class="ins-kpi"><span class="ins-kpi-lbl">Mean time between faults</span><span class="ins-kpi-val" id="ins-mtbf">—</span></div>
+          <div class="ins-kpi"><span class="ins-kpi-lbl">Mean time to clear</span><span class="ins-kpi-val" id="ins-mttc">—</span></div>
+          <div class="ins-kpi"><span class="ins-kpi-lbl">Faults / running hour</span><span class="ins-kpi-val" id="ins-per-hour">—</span></div>
+        </div>
+      </section>
+
+      <!-- 5c. Sensor & link health -->
+      <section class="card ins-health-card" aria-label="Sensor and link health">
+        <div class="card-header">
+          <h2>Sensor &amp; Link Health</h2>
+          <span class="badge-subtle">per minute, from metrics</span>
+        </div>
+        <div class="ins-verdict" id="ins-verdict" data-level="wait">
+          <span class="ins-verdict-dot" aria-hidden="true"></span>
+          <span id="ins-verdict-text">Waiting for metrics (published every 60 s).</span>
+        </div>
+        <div class="ins-empty" id="ins-health-empty">Charts fill in as metrics arrive (live or from a recorded .jsonl replay).</div>
+        <div class="ins-chart"><canvas id="ins-err-chart" aria-label="Read errors and overruns per minute"></canvas></div>
+        <div class="ins-chart"><canvas id="ins-link-chart" aria-label="Wi-Fi RSSI and free heap"></canvas></div>
+      </section>
+    </section>
+
     <!-- 6. About Strip -->
     <footer class="about-strip card">
       <div>
@@ -226,7 +284,8 @@
   <!-- Toast container for new fault notifications -->
   <div class="toast-host" id="toast-host" aria-live="polite"></div>
 
-  <script src="fx.js?v=11"></script>
-  <script src="app.js?v=11"></script>
+  <script src="fx.js?v=12"></script>
+  <script src="insights.js?v=12"></script>
+  <script src="app.js?v=12"></script>
 </body>
 </html>

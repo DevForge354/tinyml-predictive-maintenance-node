@@ -115,6 +115,7 @@
   let prevMetrics = null;
   let sensorStalled = false;
   let lastStatusState = "waiting";
+  let insightClock = null;   // timestamp of the message being handled (for insights.js)
   let isRecording = false;
   let recordedMessages = [];
 
@@ -244,6 +245,7 @@
     healthChart.options.scales.y.ticks.color = cssVar("--chart-tick");
     healthChart.options.scales.y.grid.color = cssVar("--chart-grid");
     healthChart.update("none");
+    if (window.PdmInsights) window.PdmInsights.setTheme();
   }
 
   function updateGauge(health, state) {
@@ -308,6 +310,8 @@
   }
 
   function resetDashboardVisuals() {
+    insightClock = null;
+    if (window.PdmInsights) window.PdmInsights.reset();
     prevMetrics = null;
     sensorStalled = false;
     lastStatusState = "waiting";
@@ -347,6 +351,7 @@
     const meta = STATE_META[key];
     const changed = key !== currentState;
     currentState = key;
+    if (window.PdmInsights) window.PdmInsights.state(key, insightClock || new Date());
 
     el.stateCard.setAttribute("data-state", key);
     el.stateName.textContent = meta.label;
@@ -394,6 +399,7 @@
   }
 
   function appendEventItem(ev, timeObj, suppressToast) {
+    if (window.PdmInsights) window.PdmInsights.event(ev, timeObj);
     el.eventsEmpty.classList.add("hidden");
     const isFault = ev.event === "fault";
 
@@ -495,6 +501,7 @@
     const parts = String(topic).split("/");
     const kind = parts[parts.length - 1];
     const msgDate = formatMsgTime(data.ts, fallbackDate);
+    insightClock = msgDate;
     el.barLastMsg.textContent = formatLocalTime(msgDate);
 
     if (kind === "status") {
@@ -518,6 +525,7 @@
       }
     } else if (kind === "metrics") {
       updateMetricsTiles(data);
+      if (window.PdmInsights) window.PdmInsights.metrics(data, msgDate);
       checkSensorStall(data);
     }
   }
@@ -832,6 +840,7 @@
 
     const rec = replayRecords[replayIdx++];
     if (rec.kind === "csv") {
+      insightClock = rec.time;
       el.barLastMsg.textContent = formatLocalTime(rec.time);
       setMachineState(rec.state, "csv replay", rec.uptimeS);
       if (rec.state === "idle") {
