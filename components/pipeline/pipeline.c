@@ -755,6 +755,9 @@ static void dsp_task(void *arg)
             s_dsp_win[i][2] = w[i].az;
         }
         xQueueSend(s_dsp_free_q, &msg.buf, 0);   // cannot be full: only 2 indices exist
+        // Raw window for the QNX gateway (pdm/<id>/raw). Never blocks.
+        uplink_raw_window(msg.window_id, (const float (*)[3])s_dsp_win, WINDOW_SIZE, SENSOR_LSB_PER_G,
+                          SAMPLE_RATE_HZ);
 
         int64_t t0 = esp_timer_get_time();
         esp_err_t err = features_compute(s_dsp_win, WINDOW_SIZE, &s_features);

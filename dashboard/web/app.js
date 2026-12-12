@@ -6,7 +6,7 @@
   const HEALTH_EMA_ALPHA = 2 / (8 + 1); // matches HEALTH_EMA_WINDOWS = 8 in inference.cc
   const DEBOUNCE_WINDOWS = 3;           // matches HEALTH_DEBOUNCE = 3
   const SPINUP_WINDOWS = 8;             // matches SPINUP_WINDOWS = 8 in pipeline.c (start-up guard)
-  const DEFAULT_BROKER = "ws://broker.hivemq.com:8000/mqtt";
+  const DEFAULT_BROKER = "ws://broker.emqx.io:8083/mqtt";
   const ARC_LENGTH = Math.PI * 86;      // radius 86 semicircle (~270.18 px)
 
   const STATE_META = {
@@ -246,6 +246,7 @@
     healthChart.options.scales.y.grid.color = cssVar("--chart-grid");
     healthChart.update("none");
     if (window.PdmInsights) window.PdmInsights.setTheme();
+    if (window.PdmQnx) window.PdmQnx.setTheme();
   }
 
   function updateGauge(health, state) {
@@ -312,6 +313,7 @@
   function resetDashboardVisuals() {
     insightClock = null;
     if (window.PdmInsights) window.PdmInsights.reset();
+    if (window.PdmQnx) window.PdmQnx.reset();
     prevMetrics = null;
     sensorStalled = false;
     lastStatusState = "waiting";
@@ -352,6 +354,7 @@
     const changed = key !== currentState;
     currentState = key;
     if (window.PdmInsights) window.PdmInsights.state(key, insightClock || new Date());
+    if (window.PdmQnx) window.PdmQnx.nodeState(key);
 
     el.stateCard.setAttribute("data-state", key);
     el.stateName.textContent = meta.label;
@@ -500,6 +503,12 @@
 
     const parts = String(topic).split("/");
     const kind = parts[parts.length - 1];
+    if (parts.length >= 4 && parts[2] === "qnx") {
+      // pdm/<id>/qnx/{result,event,status,metrics}: the QNX gateway, its own panel (qnx.js).
+      // Must not reach the node handlers below: qnx/status is not the ESP32's status.
+      if (window.PdmQnx) window.PdmQnx.message(kind, data, formatMsgTime(data.ts, fallbackDate));
+      return;
+    }
     const msgDate = formatMsgTime(data.ts, fallbackDate);
     insightClock = msgDate;
     el.barLastMsg.textContent = formatLocalTime(msgDate);
@@ -580,7 +589,8 @@
 
     currentBroker = brokerUrl;
     currentNodeId = nodeId;
-    const topic = `pdm/${nodeId}/#`;
+    // Exact topics: not pdm/<id>/# (that would also download the ~6 KB/s binary raw windows).
+    const topic = ["status", "event", "metrics", "qnx/+"].map((t) => `pdm/${nodeId}/${t}`);
 
     el.barBroker.textContent = brokerUrl;
     el.barNode.textContent = nodeId;

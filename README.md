@@ -6,6 +6,8 @@ An ESP32 vibration-monitoring node (ESP-IDF v5.5.6, FreeRTOS) that samples an MP
 
 ![System architecture](docs/architecture.svg)
 
+> **QNX 8.0 edge gateway:** the node also streams every raw window to a QNX 8.0 gateway that re-runs the same features and int8 models under SCHED_FIFO real-time threads, with a crash-restarting supervisor and a `/dev/pdm` resource manager. Measured in QEMU: worker back in ~1.3 ms after `kill -9`, and wake-up max 17 µs vs 12.1 ms without real-time priority under CPU load. See [qnx/README.md](qnx/README.md).
+
 ## Key Measured Results
 
 Every number below was measured on the target hardware (`ESP32-D0WD-V3 @ 240 MHz` + MPU6500 `WHO_AM_I=0x70`) or on the host against recorded datasets. Full per-phase test logs, dataset breakdowns, and ablation tables are in [docs/RESULTS.md](docs/RESULTS.md); hardware/ML debugging stories are in [docs/LESSONS.md](docs/LESSONS.md).
@@ -141,8 +143,9 @@ components/features/   C port of ml/features.py (esp-dsp FFT) + boot self-test
 components/inference/  TFLite Micro int8 NN + decision tree, idle gate, health EMA, events
 components/uplink/     Wi-Fi + MQTT client, retained status/LWT, 16-event offline ring, metrics
 dashboard/             Python live/replay MQTT dashboard (dashboard.py) + 4-theme web UI (dashboard/web/)
+qnx/                   QNX 8.0 gateway: real-time engine, supervisor + /dev/pdm resmgr, MQTT client (qnx/README.md)
 ml/                    Feature extraction, LOSO ablation, int8 TFLite & tree export (ml/README.md)
-tools/                 record_session.py, log_to_csv.py, live_eval.py, inspect_data.py, plot_results.py
+tools/                 replay_raw.py, record_session.py, log_to_csv.py, live_eval.py, inspect_data.py, plot_results.py
 docs/                  RESULTS.md, LESSONS.md, DATA_PROTOCOL.md, AUDIT.md, architecture.svg, figures/
 ```
 

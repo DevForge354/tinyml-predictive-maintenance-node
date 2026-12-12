@@ -12,10 +12,19 @@
  * Threading: the dsp task calls uplink_report() (queue send, timeout 0). Everything
  * else (JSON, MQTT enqueue, ring buffer) happens in the uplink task, core 0, priority 3.
  * esp_mqtt_client_enqueue() never waits for the network; the MQTT task sends.
+ *
+ * Raw windows (UPLINK_RAW) use a SECOND MQTT connection and their own task, so bulk
+ * data can never delay status and events: with one shared client, a slow raw write
+ * held the client lock and the report queue overflowed (measured). The dsp task
+ * packs each window (qnx/src/pdm_wire.h format) into a small queue without waiting;
+ * the raw task (lowest priority) publishes it at QoS 1 while its connection is up
+ * and fewer than RAW_OUTBOX_MAX bytes wait for PUBACK. Otherwise the window is
+ * dropped and counted (raw_dropped), never buffered without limit.
  */
 #include "uplink.h"
 
 #include <inttypes.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -45,6 +54,19 @@ static const char *TAG = "uplink";
 #define METRICS_US           (60LL * 1000000)
 #define BACKOFF_MIN_MS       1000
 #define BACKOFF_MAX_MS       30000
+#define UPLINK_RAW           1      // publish pdm/<id>/raw for the QNX gateway
+#define RAW_QUEUE_LEN        4      // ~1 s of windows to ride out a slow write
+#define RAW_PRIO             2      // below the uplink task (3)
+#define RAW_STACK            3072
+#define RAW_OUTBOX_MAX       (16 * 1024)  // ~10 windows waiting for PUBACK at most
+#define RAW_HEADER           16
+#define RAW_MAX_N            256
+#define RAW_MAX_BYTES        (RAW_HEADER + 2 * 3 * RAW_MAX_N)
+
+typedef struct {
+    uint16_t len;
+    uint8_t buf[RAW_MAX_BYTES];
+} raw_pkt_t;
 
 typedef struct {
     uplink_report_t r;
@@ -65,7 +87,7 @@ static volatile uint32_t s_last_mqtt_reconnect_ms;
 
 static bool s_started;
 static char s_id[13];
-static char s_topic_status[32], s_topic_event[32], s_topic_metrics[32];
+static char s_topic_status[32], s_topic_event[32], s_topic_metrics[32], s_topic_raw[32];
 static esp_mqtt_client_handle_t s_mqtt;
 static esp_timer_handle_t s_retry_timer;
 static QueueHandle_t s_reports;
@@ -78,7 +100,15 @@ static int s_ring_head, s_ring_count;
 static uint32_t s_events_buffered_total, s_events_dropped, s_events_sent;
 static char s_state[12] = "starting";
 static float s_health = 100.0f;
-static char s_json[384];
+static char s_json[512];
+static QueueHandle_t s_raw_q;
+static esp_mqtt_client_handle_t s_mqtt_raw;   // second connection, raw windows only
+static volatile bool s_raw_connected;
+static raw_pkt_t s_raw_build;               // dsp task only
+static raw_pkt_t s_raw_send;                // raw task only
+static uint32_t s_raw_sent;                 // raw task
+static volatile uint32_t s_raw_dropped;     // both tasks (single-word increments)
+static uint32_t s_raw_backlog;              // raw task: dropped because PUBACKs lag (subset of dropped)
 
 void uplink_set_metrics_source(uplink_metrics_fn fn) { s_metrics_fn = fn; }
 bool uplink_enabled(void) { return s_started; }
@@ -216,13 +246,115 @@ static void publish_metrics(uplink_metrics_t *prev, int64_t *prev_us)
              ",\"wifi_disconnects\":%" PRIu32 ",\"last_wifi_reconnect_ms\":%" PRIu32
              ",\"last_mqtt_reconnect_ms\":%" PRIu32 ",\"events_sent\":%" PRIu32
              ",\"events_buffered\":%" PRIu32 ",\"events_dropped\":%" PRIu32
-             ",\"reports_dropped\":%" PRIu32 "}",
+             ",\"reports_dropped\":%" PRIu32 ",\"raw_sent\":%" PRIu32 ",\"raw_dropped\":%" PRIu32 ",\"raw_backlog\":%" PRIu32 "}",
              uptime_s(), (double)rate, m.windows, m.idle, m.dropped, m.overruns, m.read_errors,
              m.sensor_down, m.feat_avg_us, m.infer_avg_us, esp_get_free_heap_size(),
              esp_get_minimum_free_heap_size(), rssi, s_wifi_disconnects, s_last_wifi_reconnect_ms,
              s_last_mqtt_reconnect_ms, s_events_sent, s_events_buffered_total, s_events_dropped,
-             s_reports_dropped);
+             s_reports_dropped, s_raw_sent, s_raw_dropped, s_raw_backlog);
     publish(s_topic_metrics, 0, false);
+}
+
+/* ------------------------------------------------------------ raw windows */
+
+static inline void put16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+
+void uplink_raw_window(uint32_t window_id, const float win[][3], int n, uint16_t lsb_per_g,
+                       uint16_t rate_hz)
+{
+#if UPLINK_RAW
+    if (!s_started || s_raw_q == NULL || n <= 0 || n > RAW_MAX_N) {
+        return;
+    }
+    if (!s_raw_connected) {
+        s_raw_dropped++;
+        return;
+    }
+    uint8_t *p = s_raw_build.buf;
+    memcpy(p, "PDMW", 4);
+    p[4] = 1;   // version
+    p[5] = 3;   // axes
+    put16(p + 6, (uint16_t)n);
+    p[8] = (uint8_t)window_id;
+    p[9] = (uint8_t)(window_id >> 8);
+    p[10] = (uint8_t)(window_id >> 16);
+    p[11] = (uint8_t)(window_id >> 24);
+    put16(p + 12, lsb_per_g);
+    put16(p + 14, rate_hz);
+    uint8_t *q = p + RAW_HEADER;
+    for (int i = 0; i < n; i++) {
+        for (int c = 0; c < 3; c++) {
+            long v = lroundf(win[i][c] * (float)lsb_per_g);   // same rounding as the DATA lines
+            if (v > INT16_MAX) v = INT16_MAX;
+            if (v < INT16_MIN) v = INT16_MIN;
+            put16(q, (uint16_t)(int16_t)v);
+            q += 2;
+        }
+    }
+    s_raw_build.len = (uint16_t)(q - p);
+    if (xQueueSend(s_raw_q, &s_raw_build, 0) != pdTRUE) {
+        s_raw_dropped++;
+    }
+#else
+    (void)window_id; (void)win; (void)n; (void)lsb_per_g; (void)rate_hz;
+#endif
+}
+
+static void on_raw_mqtt_event(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+    if (id == MQTT_EVENT_CONNECTED) {
+        s_raw_connected = true;
+        ESP_LOGI(TAG, "raw-window connection up (pdm/%s/raw)", s_id);
+    } else if (id == MQTT_EVENT_DISCONNECTED) {
+        s_raw_connected = false;
+    }
+}
+
+/* Lowest-priority task: publish raw windows. Blocking here (slow network) only
+ * delays raw data; the dsp task never waits for it (queue send with timeout 0). */
+static void raw_task(void *arg)
+{
+    for (;;) {
+        if (xQueueReceive(s_raw_q, &s_raw_send, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+        const bool backlog = esp_mqtt_client_get_outbox_size(s_mqtt_raw) > RAW_OUTBOX_MAX;
+        if (backlog) {
+            s_raw_backlog++;
+        }
+        if (!s_raw_connected || backlog ||
+            esp_mqtt_client_publish(s_mqtt_raw, s_topic_raw, (const char *)s_raw_send.buf, s_raw_send.len,
+                                    1, 0) < 0) {
+            s_raw_dropped++;
+        } else {
+            s_raw_sent++;
+        }
+    }
+}
+
+static esp_err_t raw_start(void)
+{
+#if UPLINK_RAW
+    static char client_id[24];
+    snprintf(client_id, sizeof(client_id), "pdm-%s-raw", s_id);
+    const esp_mqtt_client_config_t cfg = {
+        .broker.address.uri = CONFIG_PROJECT_MQTT_BROKER_URI,
+        .credentials.client_id = client_id,   // must differ from the main connection's id
+        .session.keepalive = 30,
+        .network.reconnect_timeout_ms = 2000,
+        .task.priority = RAW_PRIO,
+    };
+    s_mqtt_raw = esp_mqtt_client_init(&cfg);
+    if (s_mqtt_raw == NULL) {
+        return ESP_FAIL;
+    }
+    ESP_ERROR_CHECK(esp_mqtt_client_register_event(s_mqtt_raw, ESP_EVENT_ANY_ID, on_raw_mqtt_event, NULL));
+    ESP_ERROR_CHECK(esp_mqtt_client_start(s_mqtt_raw));
+    if (xTaskCreatePinnedToCore(raw_task, "uplink_raw", RAW_STACK, NULL, RAW_PRIO, NULL, UPLINK_CORE) != pdPASS) {
+        return ESP_ERR_NO_MEM;
+    }
+#endif
+    return ESP_OK;
 }
 
 /* ------------------------------------------------------------ uplink task */
@@ -371,6 +503,13 @@ esp_err_t uplink_start(void)
     snprintf(s_topic_status, sizeof(s_topic_status), "pdm/%s/status", s_id);
     snprintf(s_topic_event, sizeof(s_topic_event), "pdm/%s/event", s_id);
     snprintf(s_topic_metrics, sizeof(s_topic_metrics), "pdm/%s/metrics", s_id);
+    snprintf(s_topic_raw, sizeof(s_topic_raw), "pdm/%s/raw", s_id);
+#if UPLINK_RAW
+    s_raw_q = xQueueCreate(RAW_QUEUE_LEN, sizeof(raw_pkt_t));
+    if (s_raw_q == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+#endif
 
     s_reports = xQueueCreate(REPORT_QUEUE_LEN, sizeof(uplink_report_t));
     if (s_reports == NULL) {
@@ -399,6 +538,11 @@ esp_err_t uplink_start(void)
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &sta));
     s_wifi_wanted = true;
     ESP_ERROR_CHECK(esp_wifi_start());
+#if UPLINK_RAW
+    // Modem sleep delays incoming TCP ACKs until the next beacon, which caps the
+    // ~6 KB/s raw stream on a 250 ms round trip. The node is USB powered.
+    esp_wifi_set_ps(WIFI_PS_NONE);
+#endif
 
     // Wall-clock time for "ts" (best effort; ts stays 0 until synced).
     esp_sntp_config_t sntp = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
@@ -428,9 +572,13 @@ esp_err_t uplink_start(void)
                                 UPLINK_CORE) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
+    err = raw_start();
+    if (err != ESP_OK) {
+        return err;
+    }
     s_started = true;
-    ESP_LOGI(TAG, "starting: node id %s, SSID \"%s\", broker %s, topics pdm/%s/{status,event,metrics}",
-             s_id, CONFIG_PROJECT_WIFI_SSID, CONFIG_PROJECT_MQTT_BROKER_URI, s_id);
+    ESP_LOGI(TAG, "starting: node id %s, SSID \"%s\", broker %s, topics pdm/%s/{status,event,metrics%s}",
+             s_id, CONFIG_PROJECT_WIFI_SSID, CONFIG_PROJECT_MQTT_BROKER_URI, s_id, UPLINK_RAW ? ",raw" : "");
     return ESP_OK;
 #endif
 }

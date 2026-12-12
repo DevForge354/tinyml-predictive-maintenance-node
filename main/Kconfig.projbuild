@@ -126,11 +126,13 @@ menu "TinyML PdM Node"
         config PROJECT_MQTT_BROKER_URI
             string "MQTT broker URI"
             depends on PROJECT_UPLINK_ENABLE
-            default "mqtt://broker.hivemq.com"
+            default "mqtt://broker.emqx.io"
             help
                 The default is a PUBLIC test broker: anyone can read what the node
                 publishes. Use your own broker (e.g. mqtt://192.168.1.10) for anything
-                beyond testing.
+                beyond testing. broker.emqx.io is the default because the QNX gateway
+                needs QoS 1 delivery for pdm/<id>/raw; the public broker.hivemq.com
+                delivered QoS 1 subscriptions only intermittently in our tests.
     endmenu
 
     menu "MPU6050 I2C"

@@ -15,7 +15,7 @@ without hardware:
   - JSONL MQTT capture (lines with {"topic": ..., "payload": ...})
 
 Usage:
-    python dashboard/dashboard.py --broker broker.hivemq.com --id aabbccddeeff
+    python dashboard/dashboard.py --broker broker.emqx.io --id aabbccddeeff
     python dashboard/dashboard.py --replay data/live/results_live2.csv --speed 4
     python dashboard/dashboard.py --replay data/live/results_live2.csv --speed 0
 """
@@ -671,8 +671,8 @@ def run_replay(args) -> int:
 
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--broker", default="broker.hivemq.com",
-                   help="MQTT broker host or URI (default: broker.hivemq.com)")
+    p.add_argument("--broker", default="broker.emqx.io",
+                   help="MQTT broker host or URI (default: broker.emqx.io)")
     p.add_argument("--port", type=int, default=1883, help="MQTT broker port (default: 1883)")
     p.add_argument("--id", "--node-id", dest="id", default="",
                    help="Node id (12-hex MAC printed at boot); subscribes only to pdm/<id>/#")

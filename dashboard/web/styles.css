@@ -1487,3 +1487,37 @@ input[type="text"] {
 /* With the insights row below, the main grid no longer stretches to a full screen. */
 .dash-grid { flex: 0 0 auto; grid-template-rows: auto minmax(260px, auto); }
 .dash-grid .event-list { max-height: 260px; }
+
+/* ---------------- QNX edge gateway panel (qnx.js) ---------------- */
+.qnx-card { display: flex; flex-direction: column; gap: 10px; margin-top: 16px; }
+.qnx-card .card-header { margin-bottom: 0; }
+.qnx-grid { display: grid; grid-template-columns: 1.1fr 1fr 1.2fr; gap: 14px; align-items: start; }
+@media (max-width: 1180px) { .qnx-grid { grid-template-columns: 1fr 1fr; } .qnx-grid .qnx-col:last-child { grid-column: 1 / -1; } }
+@media (max-width: 760px)  { .qnx-grid { grid-template-columns: 1fr; } }
+.qnx-col { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.qnx-compare { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.qnx-side { display: flex; flex-direction: column; gap: 4px; align-items: flex-start; }
+.qnx-chip {
+  --s: var(--c-idle);
+  font-family: var(--font-mono); font-weight: 700; font-size: 1.05rem;
+  padding: 4px 12px; border-radius: 999px;
+  color: var(--s); border: 1px solid color-mix(in srgb, var(--s) 55%, transparent);
+  background: color-mix(in srgb, var(--s) 14%, transparent);
+  transition: color 0.3s, background 0.3s, border-color 0.3s;
+}
+.qnx-chip[data-state="normal"]    { --s: var(--c-normal); }
+.qnx-chip[data-state="imbalance"] { --s: var(--c-imbalance); }
+.qnx-chip[data-state="loose"]     { --s: var(--c-loose); }
+.qnx-chip[data-state="offline"]   { --s: var(--c-offline, #475569); }
+.qnx-match {
+  font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.05em; font-weight: 700;
+  padding: 3px 8px; border-radius: 6px; color: var(--text-muted); border: 1px dashed var(--text-muted);
+}
+.qnx-match[data-match="yes"] { color: var(--c-normal); border: 1px solid var(--c-normal); }
+.qnx-match[data-match="no"]  { color: var(--c-imbalance); border: 1px solid var(--c-imbalance); }
+.qnx-strip { width: 100%; height: 34px; display: block; border-radius: 6px; background: color-mix(in srgb, var(--text-muted) 10%, transparent); }
+.qnx-strip-cap { font-size: 0.72rem; color: var(--text-muted); }
+.qnx-kpis { grid-template-columns: repeat(2, 1fr); margin-top: 0; }
+.qnx-lost[data-bad="1"] { color: var(--c-loose); }
+.qnx-small { font-size: 0.85rem; }
+.qnx-chart { position: relative; height: 130px; }

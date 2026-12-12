@@ -11,7 +11,11 @@
  *   pdm/<id>/metrics  QoS 0, every 60 s. Sampling rate, dropped, overruns, latencies,
  *                     free heap, uptime, Wi-Fi reconnect statistics.
  *
- * Never sends raw data. Everything runs in the uplink task (core 0, low priority);
+ *   pdm/<id>/raw      QoS 1, one binary packet per 256-sample window (qnx/src/pdm_wire.h,
+ *                     1552 B, ~6 KB/s) for the QNX gateway. Sent only while MQTT is up;
+ *                     dropped and counted (raw_dropped in the metrics) when the link is slow.
+ *
+ * Everything runs in the uplink task (core 0, low priority);
  * the dsp task only drops a small report into a queue without waiting, so Wi-Fi or
  * the broker being slow can never stall sampling or classification.
  *
@@ -76,6 +80,14 @@ bool uplink_enabled(void);
 
 /** Called by the dsp task for every window. Never blocks; drops (and counts) if full. */
 void uplink_report(const uplink_report_t *r);
+
+/**
+ * Called by the dsp task for every window: packs it (int16 counts = round(g * lsb_per_g))
+ * and queues it for pdm/<id>/raw. Never blocks; drops (and counts) if the queue is full
+ * or MQTT is down. Not reentrant (one caller task).
+ */
+void uplink_raw_window(uint32_t window_id, const float win[][3], int n, uint16_t lsb_per_g,
+                       uint16_t rate_hz);
 
 /** Console control: stop or restart Wi-Fi (for the Wi-Fi on/off sampling comparison). */
 esp_err_t uplink_wifi_set(bool on);

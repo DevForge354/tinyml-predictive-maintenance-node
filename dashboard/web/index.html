@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>TinyML Predictive Maintenance Node — Live Dashboard</title>
-  <link rel="stylesheet" href="styles.css?v=12">
+  <link rel="stylesheet" href="styles.css?v=13">
   <script src="https://cdn.jsdelivr.net/npm/mqtt@5.17.0/dist/mqtt.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
 </head>
@@ -18,7 +18,7 @@
           <span class="brand-title">TinyML PdM Node</span>
         </div>
         <div class="conn-meta">
-          <span class="meta-chip" title="MQTT Broker"><span class="meta-label">Broker</span> <code id="bar-broker">ws://broker.hivemq.com:8000/mqtt</code></span>
+          <span class="meta-chip" title="MQTT Broker"><span class="meta-label">Broker</span> <code id="bar-broker">ws://broker.emqx.io:8083/mqtt</code></span>
           <span class="meta-chip" title="Subscribed Topic"><span class="meta-label">Node</span> <code id="bar-node">—</code></span>
           <span class="status-pill" id="bar-status" data-status="standby">Standby</span>
           <span class="meta-chip" title="Last Message Time"><span class="meta-label">Last msg</span> <span id="bar-last-msg">—</span></span>
@@ -52,8 +52,10 @@
       <form id="settings-form" class="settings-form">
         <div class="field">
           <label for="input-broker">Broker WebSocket URL</label>
-          <input id="input-broker" type="text" placeholder="ws://broker.hivemq.com:8000/mqtt" autocomplete="off" spellcheck="false">
+          <input id="input-broker" type="text" placeholder="ws://broker.emqx.io:8083/mqtt" autocomplete="off" spellcheck="false">
           <div class="presets">
+            <button type="button" class="preset-btn" data-broker="ws://broker.emqx.io:8083/mqtt">EMQX WS (:8083)</button>
+            <button type="button" class="preset-btn" data-broker="wss://broker.emqx.io:8084/mqtt">EMQX WSS (:8084)</button>
             <button type="button" class="preset-btn" data-broker="ws://broker.hivemq.com:8000/mqtt">HiveMQ WS (:8000)</button>
             <button type="button" class="preset-btn" data-broker="wss://broker.hivemq.com:8884/mqtt">HiveMQ WSS (:8884)</button>
           </div>
@@ -268,7 +270,49 @@
       </section>
     </section>
 
-    <!-- 6. About Strip -->
+    <!-- 6. QNX edge gateway (qnx.js): pdm/<id>/qnx/{status,result,metrics} -->
+    <section class="card qnx-card" aria-label="QNX edge gateway">
+      <div class="card-header">
+        <h2>QNX Edge Gateway</h2>
+        <span class="badge-subtle">QNX 8.0 · same features + models, re-run on QNX from the raw windows</span>
+      </div>
+      <div class="ins-verdict" id="qnx-verdict" data-level="wait">
+        <span class="ins-verdict-dot" aria-hidden="true"></span>
+        <span id="qnx-verdict-text">Waiting for the QNX gateway.</span>
+      </div>
+      <div class="qnx-grid">
+        <div class="qnx-col">
+          <div class="qnx-compare">
+            <div class="qnx-side"><span class="ins-kpi-lbl">ESP32 node</span><span class="qnx-chip" id="qnx-node-state" data-state="waiting">Waiting</span></div>
+            <span class="qnx-match" id="qnx-match" data-match="na">—</span>
+            <div class="qnx-side"><span class="ins-kpi-lbl">QNX gateway</span><span class="qnx-chip" id="qnx-gw-state" data-state="waiting">Waiting</span></div>
+          </div>
+          <canvas class="qnx-strip" id="qnx-strip" aria-label="Per-window classes on QNX: NN on top, decision tree below"></canvas>
+          <div class="qnx-strip-cap" id="qnx-agree">NN (top) and decision tree (bottom), one cell per window</div>
+        </div>
+        <div class="qnx-col">
+          <div class="ins-kpis qnx-kpis">
+            <div class="ins-kpi"><span class="ins-kpi-lbl">Windows</span><span class="ins-kpi-val" id="qnx-windows">—</span><span class="ins-kpi-sub">processed on QNX</span></div>
+            <div class="ins-kpi"><span class="ins-kpi-lbl">Lost</span><span class="ins-kpi-val qnx-lost" id="qnx-lost">—</span><span class="ins-kpi-sub" id="qnx-lost-sub">gaps · queue drops · dup</span></div>
+            <div class="ins-kpi"><span class="ins-kpi-lbl">Restarts</span><span class="ins-kpi-val" id="qnx-restarts">—</span><span class="ins-kpi-sub" id="qnx-restarts-sub">by the supervisor</span></div>
+            <div class="ins-kpi"><span class="ins-kpi-lbl">Last recovery</span><span class="ins-kpi-val" id="qnx-recovery">—</span><span class="ins-kpi-sub" id="qnx-recovery-sub">failure → worker ready</span></div>
+            <div class="ins-kpi"><span class="ins-kpi-lbl">DSP thread</span><span class="ins-kpi-val" id="qnx-prio">—</span><span class="ins-kpi-sub">scheduling</span></div>
+            <div class="ins-kpi"><span class="ins-kpi-lbl">QNX health</span><span class="ins-kpi-val" id="qnx-health">—</span><span class="ins-kpi-sub">EMA of P(normal)</span></div>
+          </div>
+        </div>
+        <div class="qnx-col">
+          <div class="ins-empty" id="qnx-empty">Latency per window appears when the gateway publishes results.</div>
+          <div class="qnx-chart"><canvas id="qnx-lat-chart" aria-label="Wake-up and receive-to-result latency per window"></canvas></div>
+          <div class="ins-kpis ins-kpis-3">
+            <div class="ins-kpi"><span class="ins-kpi-lbl">Features avg / max</span><span class="ins-kpi-val qnx-small" id="qnx-feat">—</span></div>
+            <div class="ins-kpi"><span class="ins-kpi-lbl">NN avg / max</span><span class="ins-kpi-val qnx-small" id="qnx-nn">—</span></div>
+            <div class="ins-kpi"><span class="ins-kpi-lbl">Wake-up avg / max</span><span class="ins-kpi-val qnx-small" id="qnx-wake">—</span></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 7. About Strip -->
     <footer class="about-strip card">
       <div>
         <strong>Measured benchmarks:</strong>
@@ -284,8 +328,9 @@
   <!-- Toast container for new fault notifications -->
   <div class="toast-host" id="toast-host" aria-live="polite"></div>
 
-  <script src="fx.js?v=12"></script>
-  <script src="insights.js?v=12"></script>
-  <script src="app.js?v=12"></script>
+  <script src="fx.js?v=13"></script>
+  <script src="insights.js?v=13"></script>
+  <script src="qnx.js?v=14"></script>
+  <script src="app.js?v=13"></script>
 </body>
 </html>

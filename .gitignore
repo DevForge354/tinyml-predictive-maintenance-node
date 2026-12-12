@@ -23,3 +23,7 @@ ml/.venv/
 
 # Recorded datasets can get large; commit only curated ones on purpose.
 data/raw/
+
+# QNX gateway build output
+qnx/build-host/
+qnx/build-qnx/
